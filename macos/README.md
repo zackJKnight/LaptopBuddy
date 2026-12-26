@@ -112,6 +112,14 @@ block are preserved but not automatically captured.
 
 ## Privacy boundary
 
+iCloud Drive is the preferred durable home of private, approved configuration.
+The local copy is the working state and recovery cache, so bootstrap and
+configuration edits can proceed without iCloud access. Approved changes are
+published automatically when iCloud is accessible; pending local state is
+retried by bootstrap or publish. Unclassified inventory, one-offs and trials
+stay local until intentionally promoted. Secrets belong in a purpose-built
+secret store, not in configuration snapshots.
+
 GitHub is a distribution channel for LaptopBuddy code, generic documentation,
 and synthetic test fixtures only. The program never commits, pushes, uploads
 inventory, or uploads shell configuration to GitHub.
@@ -184,6 +192,29 @@ available for Finder-assisted recovery into an empty register.
 Do not put secrets in notes; previously approved snapshots are retained as
 history even if items are subsequently demoted. LaptopBuddy never publishes personal data to GitHub.
 
+## One-time migration of legacy Windows configuration
+
+If migrating from the original Windows edition, run:
+
+```sh
+laptopbuddy archive-windows
+```
+
+This archives the specific pre-privacy-migration revision of the original
+PowerShell profile and repository list as inert text in a private local
+archive, then copies it to iCloud Drive under `LaptopBuddy/Legacy-Windows-v1-...`.
+It does not run the old profile, clone any repositories, or send data to
+GitHub. It can recover an existing matching iCloud archive without a network
+download and retries a pending local archive on normal publication. The
+archive retains the old configuration as found in GitHub, not unpublished
+edits on another machine.
+
+After the iCloud copy has uploaded, the old tracked configuration may be
+removed from the public repository. Historical Git commits are a separate
+cleanup task; removing files in a new commit does not erase prior copies.
+Never use the legacy GitHub publishing function or restore archived Windows
+code as an executable profile without reviewing it.
+
 ## Scope and future milestones
 
 - Read-only inspection, local intent recording, automatic local-first publication,
@@ -201,12 +232,13 @@ history even if items are subsequently demoted. LaptopBuddy never publishes pers
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, and `bash macos/tests/privacy.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, and `bash macos/tests/legacy.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
 storage creation, fallback, retry, deduplication and conflict protection,
 managed zsh behavior using real zsh in an isolated test home, and rejection of
-Git-backed storage and export destinations.
+Git-backed storage and export destinations, and migration of synthetic legacy
+configuration without execution or overwriting a conflicting archive.
 The inventory, developer-tools bootstrap, local iCloud Drive publication,
 and managed zsh startup hook have been smoke-tested on macOS. Automated
 privacy guard tests have run in an isolated environment.

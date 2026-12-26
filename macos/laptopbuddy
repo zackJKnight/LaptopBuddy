@@ -7,7 +7,9 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.4.1
+VERSION=0.4.2
+LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
+LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
 APPROVED="$ROOT/desired/zsh.zsh"
 TRIAL="$ROOT/local/zsh.trial.zsh"
 ICLOUD_ROOT="${LAPTOPBUDDY_ICLOUD_ROOT:-$HOME/Library/Mobile Documents/com~apple~CloudDocs}"
@@ -27,6 +29,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy shell [status|try|promote|discard]
   laptopbuddy publish
   laptopbuddy storage
+  laptopbuddy archive-windows
   laptopbuddy export [DIRECTORY]
   laptopbuddy import PERMANENT.tsv
   laptopbuddy version
@@ -425,7 +428,13 @@ recover_before_bootstrap() {
 # the root itself: its absence may mean iCloud is disabled or inaccessible.
 # A successful local copy does not prove that Apple's cloud upload finished.
 cloud_copy() {
-  local source=$1 dest="$ICLOUD_DEST/${1##*/}" tmp
+  local source=$1 dest="$ICLOUD_DEST/${1##*/}" tmp kind=${2:-snapshot}
+  local files=()
+  if [ "$kind" = legacy ]; then
+    files=(legacy-profile.ps1.txt repositories.txt manifest.sha256)
+  else
+    files=(zsh.zsh manifest.sha256 permanent.tsv)
+  fi
   if [ ! -d "$ICLOUD_ROOT" ]; then
     printf 'iCloud Drive root is not available to Terminal.\n' >&2
     return 1
@@ -456,14 +465,14 @@ cloud_copy() {
   fi
   # Check existing files before changing anything. Never overwrite a conflict.
   local name
-  for name in permanent.tsv zsh.zsh manifest.sha256; do
+  for name in "${files[@]}"; do
     if [ -L "$dest/$name" ] || { [ -e "$dest/$name" ] && ! cmp -s "$source/$name" "$dest/$name"; }; then
       printf 'Cloud snapshot conflict; existing cloud file left unchanged.\n' >&2
       return 1
     fi
   done
   # Copy the data file last so interrupted uploads are not offered as complete.
-  for name in zsh.zsh manifest.sha256 permanent.tsv; do
+  for name in "${files[@]}"; do
     [ -f "$source/$name" ] || continue
     if [ -f "$dest/$name" ]; then continue; fi
     tmp=$(mktemp "$dest/.copy.XXXXXX") || return 1
@@ -473,8 +482,79 @@ cloud_copy() {
     fi
     rm -f "$tmp"
   done
-  snapshot_matches "$source" "$dest" || return 1
+  if [ "$kind" = legacy ]; then
+    legacy_matches "$source" "$dest" || return 1
+  else
+    snapshot_matches "$source" "$dest" || return 1
+  fi
   printf 'iCloud Drive copy verified locally: %s\n' "$dest"
+}
+
+# One-time migration of the old public Windows configuration. Keep these
+# source files inert: the historic PowerShell profile contains a Git publisher.
+# Do not invoke PowerShell, clone repositories, or execute the archived text.
+legacy_manifest() {
+  (cd "$1" && shasum -a 256 legacy-profile.ps1.txt repositories.txt)
+}
+
+legacy_valid() {
+  local dir=$1 name actual
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  for name in legacy-profile.ps1.txt repositories.txt manifest.sha256; do
+    [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] || return 1
+  done
+  actual=$(legacy_manifest "$dir") || return 1
+  [ -n "$actual" ] && [ "$actual" = "$(cat "$dir/manifest.sha256")" ]
+}
+
+legacy_matches() {
+  local a=$1 b=$2 name
+  legacy_valid "$a" && legacy_valid "$b" || return 1
+  for name in legacy-profile.ps1.txt repositories.txt manifest.sha256; do
+    cmp -s "$a/$name" "$b/$name" || return 1
+  done
+}
+
+publish_legacy() {
+  [ -e "$LEGACY_ARCHIVE" ] || return 0
+  if ! outside_git_tree "$LEGACY_ARCHIVE" || ! legacy_valid "$LEGACY_ARCHIVE"; then
+    printf 'Legacy archive is invalid; nothing copied.\n' >&2
+    return 1
+  fi
+  if cloud_copy "$LEGACY_ARCHIVE" legacy; then
+    printf 'Windows legacy archive: iCloud Drive copy verified locally; Apple cloud upload is not verified.\n'
+  else
+    printf 'Windows legacy archive: iCloud publication pending; local archive retained.\n'
+    return 1
+  fi
+}
+
+archive_windows() {
+  require_init
+  local stage cloud="$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}" base
+  outside_git_tree "$LEGACY_ARCHIVE" || fail 'Unsafe legacy archive destination.'
+  if [ ! -e "$LEGACY_ARCHIVE" ]; then
+    stage=$(mktemp -d "$ROOT/exports/.legacy.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    if [ -e "$cloud" ] || [ -L "$cloud" ]; then
+      outside_git_tree "$cloud" && legacy_valid "$cloud" || fail 'Existing iCloud legacy archive is incomplete or unsafe; no overwrite.'
+      cp "$cloud/legacy-profile.ps1.txt" "$cloud/repositories.txt" "$cloud/manifest.sha256" "$stage/"
+      legacy_valid "$stage" || fail 'Legacy archive changed during recovery; retry.'
+    else
+      base="https://raw.githubusercontent.com/zackJKnight/LaptopBuddy/$LEGACY_REF"
+      curl --proto '=https' --proto-redir '=https' -fsSL "$base/Microsoft.PowerShell_profile.ps1" -o "$stage/legacy-profile.ps1.txt" || fail 'Could not retrieve legacy Windows profile. No archive created.'
+      curl --proto '=https' --proto-redir '=https' -fsSL "$base/repoList.txt" -o "$stage/repositories.txt" || fail 'Could not retrieve legacy repository list. No archive created.'
+      [ -s "$stage/legacy-profile.ps1.txt" ] && [ -s "$stage/repositories.txt" ] || fail 'Legacy source files are empty.'
+      legacy_manifest "$stage" > "$stage/manifest.sha256"
+    fi
+    [ ! -e "$LEGACY_ARCHIVE" ] || fail 'Legacy archive appeared during import; retry.'
+    mv "$stage" "$LEGACY_ARCHIVE"
+    trap - EXIT
+  fi
+  legacy_valid "$LEGACY_ARCHIVE" || fail 'Local Windows legacy archive is incomplete or altered; no overwrite.'
+  printf 'Legacy Windows configuration archived as text: %s\n' "$LEGACY_ARCHIVE"
+  publish_legacy || return 75
+  printf 'No archived code executed. Confirm the archive has uploaded in Finder before removing the public originals.\n'
 }
 
 snapshot_manifest() {
@@ -554,12 +634,13 @@ publish() {
     printf 'iCloud publication pending. Local snapshot retained; retry with laptopbuddy publish (or bootstrap).\n'
     printf 'If macOS denies Terminal access, copy the local snapshot folder in Finder.\n'
   fi
+  publish_legacy || :
 }
 
 storage_status() {
   require_init
   local snapshot
-  printf 'Storage preference: iCloud Drive, with local-first recovery.\n'
+  printf 'Private durable storage: iCloud Drive; local working state and recovery cache.\n'
   printf 'Local snapshots: %s/exports\n' "$ROOT"
   printf 'iCloud destination: %s\n' "$ICLOUD_DEST"
   snapshot=$(latest_snapshot || true)
@@ -569,6 +650,13 @@ storage_status() {
     printf 'Latest snapshot: iCloud Drive copy matches local data (upload not verified).\n'
   else
     printf 'Latest snapshot: local only or iCloud copy unavailable/conflicting.\n'
+  fi
+  if [ -e "$LEGACY_ARCHIVE" ]; then
+    if legacy_matches "$LEGACY_ARCHIVE" "$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}"; then
+      printf 'Windows legacy archive: iCloud copy matches local archive (upload not verified).\n'
+    else
+      printf 'Windows legacy archive: local only or iCloud copy unavailable/conflicting.\n'
+    fi
   fi
 }
 
@@ -634,6 +722,7 @@ case "${1:-help}" in
   shell) shift; shell_command "$@";;
   publish) [ "$#" = 1 ] || fail 'Usage: publish'; publish;;
   storage) [ "$#" = 1 ] || fail 'Usage: storage'; storage_status;;
+  archive-windows) [ "$#" = 1 ] || fail 'Usage: archive-windows'; archive_windows;;
   export) shift; export_snapshot "$@";;
   import) shift; import_snapshot "$@";;
   version|--version) printf '%s\n' "$VERSION";;

@@ -340,3 +340,6 @@ zsh.zsh
 zsh.trial.zsh
 latest-snapshot
 devtools.pending
+Legacy-Windows-v*/
+repoList.txt
+legacy-profile.ps1.txt
