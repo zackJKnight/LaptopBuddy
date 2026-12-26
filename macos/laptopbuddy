@@ -1,0 +1,1335 @@
+#!/bin/bash
+# Native macOS bootstrap and intent register; compatible with Bash 3.2.
+set -euo pipefail
+umask 077
+
+ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
+REGISTER="$ROOT/desired/tools.tsv"
+OBSERVED="$ROOT/inventory/observed.tsv"
+HEADER=$'id\tstate\tprovider\tpackage\tnote'
+VERSION=0.7.0
+UPDATE_REF=macos/phase-1-bootstrap
+LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
+LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
+APPROVED="$ROOT/desired/zsh.zsh"
+TRIAL="$ROOT/local/zsh.trial.zsh"
+ICLOUD_ROOT="${LAPTOPBUDDY_ICLOUD_ROOT:-$HOME/Library/Mobile Documents/com~apple~CloudDocs}"
+ICLOUD_DEST="$ICLOUD_ROOT/LaptopBuddy"
+LATEST="$ROOT/storage/latest-snapshot"
+
+fail() { printf 'LaptopBuddy: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'HELP'
+LaptopBuddy — first-run environment inventory and intent management
+
+  laptopbuddy init
+  laptopbuddy bootstrap [--plan|--retry]
+  laptopbuddy scan
+  laptopbuddy review [--last-scan]
+  laptopbuddy develop
+  laptopbuddy restore [--plan|--apply]
+  laptopbuddy status
+  laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
+  laptopbuddy setup
+  laptopbuddy shell [setup|status|try|promote|discard]
+  laptopbuddy publish
+  laptopbuddy storage
+  laptopbuddy archive-windows
+  laptopbuddy export [DIRECTORY]
+  laptopbuddy import PERMANENT.tsv
+  laptopbuddy update
+  laptopbuddy version
+
+States: permanent, evaluating, one-off, ignored
+Providers: apple, command, brew-formula, brew-cask, macports, application, manual, official, fnm-node
+Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
+Scan detects installed tools; review guides classification; record is an explicit decision, never an installer.
+Bootstrap installs the command and a managed zsh alias, then offers permanent package restoration.
+Restore previews missing approved items; --apply installs supported packages using an existing manager.
+Publish preserves permanent records and approved zsh configuration locally, then copies them to iCloud when available.
+Export creates an explicit standalone snapshot outside Git repositories.
+GitHub is only a source for program code, never a data destination.
+Import never installs software.
+HELP
+}
+# No Git invocation is needed: the marker exists even for worktrees/submodules,
+# and this check must work before Apple's Command Line Tools are installed.
+# Resolve existing ancestors physically so symlinks cannot redirect writes into
+# a working tree. Fail closed if the directory cannot be resolved.
+outside_git_tree() {
+  local dir=$1
+  [ ! -L "$dir" ] || return 1
+  while [ ! -d "$dir" ]; do
+    [ ! -e "$dir" ] && [ ! -L "$dir" ] || return 1
+    dir=$(dirname "$dir")
+  done
+  dir=$(cd -P -- "$dir" && pwd -P) || return 1
+  while :; do
+    if [ -e "$dir/.git" ] || [ -L "$dir/.git" ] ||
+       { [ -f "$dir/HEAD" ] && [ -d "$dir/objects" ] && [ -d "$dir/refs" ]; }; then
+      return 1
+    fi
+    [ "$dir" != / ] || break
+    dir=$(dirname "$dir")
+  done
+}
+
+private_state_guard() {
+  local dir file
+  for dir in "$ROOT" "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports" "$ROOT/storage" "$ROOT/local" "$ROOT/local/backups" "$ROOT/bootstrap"; do
+    outside_git_tree "$dir" || fail "Private storage must be a safe directory outside Git repositories: $dir"
+  done
+  for file in "$REGISTER" "$APPROVED" "$TRIAL" "$OBSERVED" "$ROOT/inventory/system.txt" "$LATEST" "$ROOT/bootstrap/devtools.pending"; do
+    [ ! -L "$file" ] || fail "Private state file is a symlink; refusing storage access: $file"
+  done
+}
+
+require_init() { private_state_guard; [ -f "$REGISTER" ] || fail 'Run laptopbuddy init first.'; }
+clean_field() {
+  case "$1" in *$'\t'*|*$'\n'*|*$'\r'*) fail 'Fields cannot contain tabs or newlines.';; esac
+}
+valid_id() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+valid_state() { case "$1" in permanent|evaluating|one-off|ignored) return 0;; *) return 1;; esac; }
+valid_provider() {
+  case "$1" in apple|command|brew-formula|brew-cask|macports|application|manual|official|fnm-node) return 0;; *) return 1;; esac
+}
+
+init() {
+  private_state_guard
+  mkdir -p "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports" "$ROOT/storage"
+  if [ ! -e "$REGISTER" ]; then
+    (set -C; printf '%s\n' "$HEADER" > "$REGISTER") || fail 'Could not initialize register.'
+  fi
+  printf 'Local state initialized: %s\n' "$ROOT"
+}
+
+# Check the selected developer directory AND its real Git executable; never
+# invoke /usr/bin/git (Apple's on-demand installer shim) during discovery.
+developer_tools_ready() {
+  local selected binary
+  command -v xcode-select >/dev/null 2>&1 || return 1
+  selected=$(xcode-select -p 2>/dev/null) || return 1
+  [ -d "$selected" ] || return 1
+  for binary in "$selected/usr/bin/git" "$selected/Toolchains/XcodeDefault.xctoolchain/usr/bin/git"; do
+    if [ -x "$binary" ] && "$binary" --version >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The only default installable prerequisite at present. Honor existing intent
+# (including an explicitly non-permanent classification) instead of overwriting it.
+check_devtools_intent() {
+  [ -f "$REGISTER" ] || return 0
+  local conflicts
+  conflicts=$(awk -F '\t' 'NR>1 && ($1=="devtools" || ($3=="apple" && $4=="command-line-tools")) && ($2!="permanent" || $3!="apple" || $4!="command-line-tools") {print $1}' "$REGISTER")
+  [ -z "$conflicts" ] || fail "Conflicting developer tools record: $conflicts. Review your intent before bootstrapping."
+}
+
+bootstrap() {
+  [ "$#" -le 1 ] || fail 'Usage: bootstrap [--plan|--retry]'
+  local option=${1:-} pending="$ROOT/bootstrap/devtools.pending" existing
+  case "$option" in ''|--plan|--retry) :;; *) fail 'Usage: bootstrap [--plan|--retry]';; esac
+  command -v xcode-select >/dev/null 2>&1 || fail 'Apple xcode-select is unavailable.'
+  private_state_guard
+  check_devtools_intent
+  if [ "$option" = --plan ]; then
+    printf 'Plan: initialize local state if needed, offer recovery if iCloud snapshots exist and the register is empty, then record Apple developer tools as permanent if not recorded.\n'
+    if developer_tools_ready; then
+      printf 'Developer tools are usable; refresh inventory.\n'
+    elif [ -f "$pending" ]; then
+      printf 'Installer previously requested; verify after completion or explicitly retry.\n'
+    else
+      printf 'Developer tools missing: request Apple installer and pause for required confirmation.\n'
+    fi
+    printf 'After developer tools verification, install the command and managed zsh alias, publish approved intent and offer restoration of missing permanent packages.\n'
+    printf 'No changes made.\n'
+    return
+  fi
+  init
+  recover_before_bootstrap
+  check_devtools_intent
+  existing=$(awk -F '\t' 'NR>1 && $3=="apple" && $4=="command-line-tools" {print $1}' "$REGISTER")
+  if [ -z "$existing" ]; then
+    LAPTOPBUDDY_DEFER_PUBLISH=1 record devtools permanent apple command-line-tools 'Required for Git and development tools'
+  fi
+
+  if developer_tools_ready; then
+    rm -f "$pending"
+    printf 'Developer tools verified: selected Git executable runs successfully.\n'
+    finish_bootstrap
+    return
+  fi
+
+  # A pending marker means a request was issued, not that installation succeeded.
+  # On repeat runs, verify first and do not launch another installer unnecessarily.
+  if [ -f "$pending" ] && [ "$option" != --retry ]; then
+    printf 'Developer tools installation is not verified yet. Complete the Apple dialog, then rerun bootstrap.\n'
+    printf 'If you cancelled the installer, use bootstrap --retry.\n'
+    return 75
+  fi
+  mkdir -p "$ROOT/bootstrap"
+  printf 'Requesting Apple Command Line Developer Tools installer...\n'
+  if ! xcode-select --install; then
+    if developer_tools_ready; then
+      rm -f "$pending"
+      printf 'Developer tools verified.\n'
+      finish_bootstrap
+      return
+    fi
+    fail 'Apple did not accept the install request. Check for an existing dialog or retry when ready.'
+  fi
+  date -u '+%Y-%m-%dT%H:%M:%SZ' > "$pending"
+  if developer_tools_ready; then
+    rm -f "$pending"
+    printf 'Developer tools verified.\n'
+    finish_bootstrap
+    return
+  fi
+  printf 'Installer requested, not yet verified. Complete Apple’s dialog, then rerun bootstrap.\n'
+  return 75
+}
+
+finish_bootstrap() {
+  shell_setup
+  scan
+  publish
+  restore_from_inventory offer
+  printf 'Bootstrap complete. See any remaining manual or blocked items above.\n'
+}
+
+# Prefer the manager in the current PATH, then the normal native location.
+# This also handles the Terminal session immediately after a manager install.
+manager_path() {
+  local name=$1 found path
+  found=$(type -P "$name" || true)
+  if [ -n "$found" ] && [ -x "$found" ]; then printf '%s\n' "$found"; return; fi
+  case "$name" in
+    brew)
+      if [ "$(uname -m)" = arm64 ]; then path=/opt/homebrew/bin/brew
+      else path=/usr/local/bin/brew; fi;;
+    port) path=/opt/local/bin/port;;
+    *) return 1;;
+  esac
+  [ -x "$path" ] || return 1
+  printf '%s\n' "$path"
+}
+
+scan() {
+  require_init
+  local tmp details tool item lines app dir provider package brew_path port_path
+  brew_path=$(manager_path brew || true)
+  port_path=$(manager_path port || true)
+  tmp=$(mktemp "$ROOT/inventory/.observed.XXXXXX")
+  details=$(mktemp "$ROOT/inventory/.system.XXXXXX")
+  trap 'rm -f "$tmp" "$details"' EXIT
+  {
+    printf 'Captured (UTC): '; date -u '+%Y-%m-%dT%H:%M:%SZ'
+    if command -v sw_vers >/dev/null 2>&1; then sw_vers; fi
+    printf 'Architecture: '; uname -m
+    printf 'Shell: %s\n' "${SHELL:-unknown}"
+  } > "$details"
+  {
+    if developer_tools_ready; then
+      printf 'apple\tcommand-line-tools\n'
+    fi
+    [ -z "$brew_path" ] || printf 'command\tbrew\n'
+    [ -z "$port_path" ] || printf 'command\tport\n'
+    for tool in pwsh fnm mise node chezmoi; do
+      if command -v "$tool" >/dev/null 2>&1; then
+        printf 'command\t%s\n' "$tool"
+      fi
+    done
+    # Include any explicitly registered commands; Apple's Git shim is not a usable
+    # Git installation before developer tools are configured.
+    while IFS= read -r tool; do
+      [ -n "$tool" ] || continue
+      if [ "$tool" = git ] && [ "$(command -v git || true)" = /usr/bin/git ]; then
+        developer_tools_ready || continue
+      fi
+      command -v "$tool" >/dev/null 2>&1 && printf 'command\t%s\n' "$tool" || :
+    done < <(awk -F '\t' 'NR>1 && $3=="command" {print $4}' "$REGISTER")
+    if [ -n "$brew_path" ]; then
+      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 "$brew_path" list --formula) || fail 'Homebrew formula inventory failed; previous scan preserved.'
+      while IFS= read -r item; do [ -z "$item" ] || printf 'brew-formula\t%s\n' "$item"; done <<< "$lines"
+      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 "$brew_path" list --cask) || fail 'Homebrew cask inventory failed; previous scan preserved.'
+      while IFS= read -r item; do [ -z "$item" ] || printf 'brew-cask\t%s\n' "$item"; done <<< "$lines"
+    fi
+    if [ -n "$port_path" ]; then
+      lines=$("$port_path" -q installed) || fail 'MacPorts inventory failed; previous scan preserved.'
+      printf '%s\n' "$lines" | awk '/\(active\)/ {print "macports\t" $1}'
+    fi
+    profile_observations
+    for dir in /Applications "$HOME/Applications"; do
+      for app in "$dir"/*.app; do
+        [ -d "$app" ] || continue
+        item=${app##*/}; item=${item%.app}
+        case "$item" in *$'\t'*|*$'\n'*|*$'\r'*) continue;; esac
+        printf 'application\t%s\n' "$item"
+      done
+    done
+  } | LC_ALL=C sort -u > "$tmp"
+  mv "$tmp" "$OBSERVED"
+  mv "$details" "$ROOT/inventory/system.txt"
+  trap - EXIT
+  printf 'Inventory saved locally to %s\n' "$ROOT/inventory"
+}
+
+record() {
+  require_init
+  [ "$#" -ge 4 ] && [ "$#" -le 5 ] || fail 'Usage: record ID STATE PROVIDER PACKAGE [NOTE]'
+  local id=$1 state=$2 provider=$3 package=$4 note=${5:-} tmp old_state
+  valid_id "$id" || fail 'Invalid ID; use letters, digits, dots, hyphens or underscores.'
+  valid_state "$state" || fail 'Invalid state.'
+  valid_provider "$provider" || fail 'Invalid provider.'
+  [ -n "$package" ] || fail 'Package is required.'
+  clean_field "$package"; clean_field "$note"
+  # Do not let two logical IDs claim the same observed item.
+  if ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && $1!=ENVIRON["ID"] && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"; then
+    fail 'Another ID already owns this provider/package.'
+  fi
+  old_state=$(awk -F '\t' -v id="$id" 'NR>1 && $1==id {print $2}' "$REGISTER")
+  tmp=$(mktemp "$ROOT/desired/.tools.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  awk -F '\t' -v id="$id" 'NR==1 || $1!=id' "$REGISTER" > "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$provider" "$package" "$note" >> "$tmp"
+  mv "$tmp" "$REGISTER"
+  trap - EXIT
+  printf '%s recorded as %s. No software changed.\n' "$id" "$state"
+  if [ "${LAPTOPBUDDY_DEFER_PUBLISH:-0}" != 1 ] && { [ "$state" = permanent ] || [ "$old_state" = permanent ]; }; then
+    publish
+  fi
+}
+
+# Guide a user through individual decisions rather than forcing them to
+# remember IDs, provider names or command syntax. No automatic promotions.
+review_id() {
+  local base candidate suffix=1
+  base=$(printf '%s-%s' "$1" "$2" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed 's/[^a-z0-9._-][^a-z0-9._-]*/-/g')
+  candidate=$base
+  while awk -F '\t' -v id="$candidate" 'NR>1 && $1==id {found=1} END {exit !found}' "$REGISTER"; do
+    suffix=$((suffix+1))
+    candidate="$base-$suffix"
+  done
+  printf '%s\n' "$candidate"
+}
+
+review() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: review [--last-scan]'
+  case "${1:-}" in
+    '') scan;;
+    --last-scan) [ -f "$OBSERVED" ] || fail 'No inventory yet; run review without --last-scan.';;
+    *) fail 'Usage: review [--last-scan]';;
+  esac
+  local provider package id state choice next note count=0 changed=0
+  printf '\nReview installed items (unclassified or evaluating). This may include dependencies and system apps.\n'
+  printf '1 = keep permanently; 2 = evaluate; 3 = one-off; 4 = ignore; Enter = later; q = finish.\n'
+  # Read candidates from a separate file descriptor so choices come from stdin.
+  while IFS=$'\t' read -r provider package id state <&3; do
+    count=$((count+1))
+    while :; do
+      printf '\n%s:%s [%s] > ' "$provider" "$package" "$state"
+      IFS= read -r choice || choice=q
+      case "$choice" in
+        1) next=permanent; break;;
+        2) next=evaluating; break;;
+        3) next=one-off; break;;
+        4) next=ignored; break;;
+        ''|q|Q) next=; break;;
+        *) printf 'Choose 1, 2, 3, 4, Enter, or q.\n';;
+      esac
+    done
+    case "$choice" in q|Q) break;; esac
+    [ -n "$next" ] || continue
+    [ "$state" != "$next" ] || continue
+    note=''
+    if [ "$id" = '-' ]; then
+      id=$(review_id "$provider" "$package")
+    else
+      note=$(awk -F '\t' -v id="$id" 'NR>1 && $1==id {print $5}' "$REGISTER")
+    fi
+    # Each permanent decision is immediately durable; never lose decisions
+    # simply because a review was interrupted.
+    record "$id" "$next" "$provider" "$package" "$note"
+    changed=$((changed+1))
+  done 3< <(awk -F '\t' '
+    FILENAME==ARGV[1] {if(FNR>1) {k=$3 SUBSEP $4; ids[k]=$1; states[k]=$2} next}
+    NF==2 {k=$1 SUBSEP $2; if (!(k in states) || states[k]=="evaluating")
+      printf "%s\t%s\t%s\t%s\n",$1,$2,(k in ids ? ids[k] : "-"),(k in states ? states[k] : "unclassified")}
+  ' "$REGISTER" "$OBSERVED")
+  if [ "$count" = 0 ]; then printf 'Nothing needs review.\n'
+  else printf '\nReview complete: %s decision(s) updated.\n' "$changed"; fi
+}
+
+# Preview branch is the update channel while phase 1 remains a draft.
+# Fetch only the program itself, validate and replace atomically. Never run
+# downloaded code as part of update and never transmit local state.
+update_self() {
+  local target="$HOME/.local/bin/laptopbuddy" dir="$HOME/.local/bin" tmp source downloaded
+  [ -f "$target" ] && [ ! -L "$target" ] || fail 'Expected LaptopBuddy at ~/.local/bin/laptopbuddy.'
+  outside_git_tree "$dir" || fail 'Install directory must be outside Git repositories.'
+  # Mutable raw branch URLs can be cached. Explicit user-requested updates
+  # bypass that cache where possible and report the actual fetched version.
+  source="https://raw.githubusercontent.com/zackJKnight/LaptopBuddy/refs/heads/$UPDATE_REF/macos/laptopbuddy?fresh=$(date +%s)-$RANDOM"
+  tmp=$(mktemp "$dir/.laptopbuddy-update.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -H 'Cache-Control: no-cache' -fsSL "$source" -o "$tmp" || fail 'Update download failed; existing command unchanged.'
+  [ "$(head -n 1 "$tmp")" = '#!/bin/bash' ] &&
+    grep -Eq '^VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$tmp" &&
+    /bin/bash -n "$tmp" || fail 'Downloaded script failed validation; existing command unchanged.'
+  downloaded=$(sed -n 's/^VERSION=//p' "$tmp")
+  if cmp -s "$target" "$tmp"; then
+    printf 'Downloaded version %s matches the installed executable.\n' "$downloaded"
+  else
+    chmod 700 "$tmp"
+    [ ! -L "$target" ] || fail 'Install target changed during update.'
+    mv "$tmp" "$target"
+    printf 'LaptopBuddy updated to %s. Run bootstrap as needed.\n' "$downloaded"
+  fi
+  rm -f "$tmp"
+  trap - EXIT
+}
+
+observed_has() {
+  PROVIDER="$1" PACKAGE="$2" awk -F '\t' '$1==ENVIRON["PROVIDER"] && $2==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$OBSERVED"
+}
+
+# Only a concrete unqualified identifier can be passed to an installer.
+# Never pass options, URLs, paths, formulas from arbitrary taps, variants,
+# MacPorts pseudo-portnames, or selectors from a recovery register.
+restorable_name() {
+  local provider=$1 name=$2 lower
+  case "$provider" in
+    official) case "$name" in macports|homebrew|powershell|vscode) :;; *) return 1;; esac;;
+    fnm-node) case "$name" in 22|24|26) :;; *) return 1;; esac;;
+    brew-formula|brew-cask) [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]*$ ]];;
+    macports)
+      [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+      lower=$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+      case "$lower" in all|current|active|inactive|installed|uninstalled|outdated|obsolete|requested|unrequested|leaves|rleaves|and|or|not) return 1;; esac
+      ;;
+    *) return 1;;
+  esac
+}
+
+restore() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: restore [--plan|--apply]'
+  local mode=${1:---plan}
+  case "$mode" in --plan|--apply) :;; *) fail 'Usage: restore [--plan|--apply]';; esac
+  scan
+  restore_from_inventory "$mode"
+}
+
+restore_from_inventory() {
+  local mode=$1 id provider package note choice brew_path port_path result idx count=0 present=0 blocked=0 manual=0 failed=0
+  local ids=() providers=() packages=()
+  brew_path=$(manager_path brew || true)
+  port_path=$(manager_path port || true)
+  printf '\n=== Permanent restore plan ===\n'
+  while IFS=$'\t' read -r id provider package note <&3; do
+    if observed_has "$provider" "$package"; then
+      printf 'Present: %s (%s:%s)\n' "$id" "$provider" "$package"
+      present=$((present+1))
+      continue
+    fi
+    case "$provider" in
+      official|fnm-node|brew-formula|brew-cask|macports)
+        if ! restorable_name "$provider" "$package"; then
+          printf 'Manual: %s (%s:%s) — package name needs explicit review.\n' "$id" "$provider" "$package"
+          manual=$((manual+1))
+        elif { [ "$provider" = macports ] && [ -z "$port_path" ] && ! approved_package official macports; } ||
+             { { [ "$provider" = brew-formula ] || [ "$provider" = brew-cask ]; } && [ -z "$brew_path" ] && ! approved_package official homebrew; }; then
+          printf 'Blocked: %s (%s:%s) — its approved package manager is unavailable.\n' "$id" "$provider" "$package"
+          blocked=$((blocked+1))
+        else
+          printf 'Install: %s (%s:%s)\n' "$id" "$provider" "$package"
+          ids[$count]="$id"; providers[$count]="$provider"; packages[$count]="$package"
+          count=$((count+1))
+        fi
+        ;;
+      apple)
+        if [ "$package" = command-line-tools ]; then
+          printf 'Blocked: %s — run bootstrap for Apple developer tools.\n' "$id"
+          blocked=$((blocked+1))
+        else
+          printf 'Manual: %s (%s:%s) — use the official installer.\n' "$id" "$provider" "$package"
+          manual=$((manual+1))
+        fi
+        ;;
+      *) printf 'Manual: %s (%s:%s) — install from its official source or assign an approved package provider.\n' "$id" "$provider" "$package"
+         manual=$((manual+1));;
+    esac
+  done 3< <(awk -F '\t' 'NR>1 && $2=="permanent" {priority=2; if($3=="official" && ($4=="macports" || $4=="homebrew")) priority=0; else if($3=="fnm-node") priority=3; else if($4=="fnm") priority=1; printf "%d\t%s\t%s\t%s\t%s\n",priority,$1,$3,$4,$5}' "$REGISTER" | LC_ALL=C sort -s -n -k1,1 | cut -f2-)
+  printf 'Present: %s | Ready to install: %s | Blocked: %s | Manual: %s\n' "$present" "$count" "$blocked" "$manual"
+
+  if [ "$count" -eq 0 ]; then
+    printf 'No automatic package installations needed or available.\n'
+    return
+  fi
+  if [ "$mode" = --plan ]; then
+    printf 'No packages installed. Run laptopbuddy restore --apply to install the listed packages.\n'
+    return
+  fi
+  printf 'Package managers may install or update dependencies and request administrator approval.\n'
+  if [ "$mode" = offer ]; then
+    if [ ! -t 0 ]; then
+      printf 'Noninteractive bootstrap: no package installations started. Run laptopbuddy restore --apply to continue.\n'
+      return
+    fi
+    printf 'Install the listed permanent packages now? [y/N] '
+    IFS= read -r choice || choice=n
+    case "$choice" in y|Y|yes|YES) :;; *) printf 'Package installation deferred. Run laptopbuddy restore --apply later.\n'; return;; esac
+  fi
+
+  for ((idx=0; idx<count; idx++)); do
+    id=${ids[$idx]}; provider=${providers[$idx]}; package=${packages[$idx]}
+    # Recheck intent before each installation; no command text from the register
+    # is ever evaluated. Only the manager and exact package identifier are used.
+    if ! ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && $1==ENVIRON["ID"] && $2=="permanent" && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"; then
+      printf 'Skipped %s: approved intent changed.\n' "$id"
+      continue
+    fi
+    printf '\nRestoring %s (%s:%s)...\n' "$id" "$provider" "$package"
+    result=0
+    brew_path=$(manager_path brew || true)
+    port_path=$(manager_path port || true)
+    case "$provider" in
+      official) install_official "$package" || result=$?;;
+      fnm-node) install_node "$package" || result=$?;;
+      brew-formula)
+        if [ -z "$brew_path" ]; then result=1
+        else HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --formula "$package" || result=$?; fi;;
+      brew-cask)
+        if [ -z "$brew_path" ]; then result=1
+        else HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --cask "$package" || result=$?; fi;;
+      macports)
+        # An exact single port must exist in the installed manager's index.
+        if [ -z "$port_path" ]; then
+          result=1
+        elif [ "$("$port_path" -q info --index --line --name "$package" 2>/dev/null || true)" != "$package" ]; then
+          printf 'MacPorts could not resolve the exact approved name: %s.\n' "$package"
+          result=1
+        elif [ -t 0 ]; then
+          sudo "$port_path" install "$package" || result=$?
+        else
+          sudo -n "$port_path" install "$package" || result=$?
+        fi;;
+    esac
+    if [ "$result" -ne 0 ]; then
+      printf 'Installation failed or was cancelled for %s (exit %s).\n' "$id" "$result" >&2
+      failed=$((failed+1))
+      case "$result" in 130|143) printf 'Restore interrupted; remaining packages deferred.\n'; return "$result";; esac
+    fi
+  done
+
+  # An installer returning success is not proof of restoration.
+  scan
+  printf '\n=== Restore results ===\n'
+  for ((idx=0; idx<count; idx++)); do
+    if observed_has "${providers[$idx]}" "${packages[$idx]}"; then
+      printf 'Observed: %s\n' "${ids[$idx]}"
+    else
+      printf 'Not observed: %s — rerun restore after resolving the installation.\n' "${ids[$idx]}"
+      failed=$((failed+1))
+    fi
+  done
+  [ "$blocked" -eq 0 ] && [ "$manual" -eq 0 ] || printf 'Other blocked/manual items remain. Review the plan for details.\n'
+  if [ "$failed" -gt 0 ]; then
+    printf 'Some installations failed or could not be verified; permanent intent is unchanged.\n'
+    return 1
+  fi
+  printf 'Supported package installations verified by inventory.\n'
+}
+
+status() {
+  require_init
+  printf '\n=== Recorded intent ===\n'
+  awk -F '\t' 'NR>1 {printf "%-12s %-20s %s:%s  %s\n",$2,$1,$3,$4,$5; count++} END {if(!count) print "(none yet)"}' "$REGISTER"
+  printf '\n=== Last observed inventory ===\n'
+  if [ ! -f "$OBSERVED" ]; then printf 'Run laptopbuddy scan.\n'; return; fi
+  cat "$ROOT/inventory/system.txt"
+  awk -F '\t' 'FILENAME==ARGV[1] {if(FNR>1) {key=$3 SUBSEP $4; state[key]=$2} next} {key=$1 SUBSEP $2; printf "%-12s %s:%s\n", (key in state ? state[key] : "unclassified"), $1,$2; seen[key]=1; count++} END {if(!count) print "(no detected items)"; print "\n=== Permanent records not observed ==="; for(key in state) if(state[key]=="permanent" && !(key in seen)) {split(key,a,SUBSEP); print a[1] ":" a[2]; missing++} if(!missing) print "(none)"}' "$REGISTER" "$OBSERVED"
+  printf '\nInventory is a limited snapshot; unclassified does not mean unwanted.\n'
+}
+
+# Only the managed startup block is owned by LaptopBuddy. The active file is
+# local, not a live symlink to cloud storage. No changes to .zshenv or .zprofile.
+shell_alias() {
+  # Resolve HOME in the interactive shell, safely including spaces.
+  cat <<'ALIAS'
+alias laptopbuddy='"$HOME/.local/bin/laptopbuddy"'
+ALIAS
+}
+
+shell_block() {
+  cat <<'BLOCK'
+# >>> LaptopBuddy managed zsh >>>
+typeset -U path PATH
+path=("$HOME/.local/bin" "${path[@]}")
+if [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/local/zsh.trial.zsh" ]]; then
+  source "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/local/zsh.trial.zsh"
+elif [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh" ]]; then
+  source "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh"
+fi
+BLOCK
+  if [ "${1:-current}" != legacy ]; then
+    shell_alias
+  fi
+  printf '%s\n' '# <<< LaptopBuddy managed zsh <<<'
+}
+
+# Bootstrap also works from a reviewed downloaded script or source checkout.
+# Never silently replace a different existing executable: update is explicit.
+install_local_command() {
+  local dir="$HOME/.local/bin" target="$HOME/.local/bin/laptopbuddy" src="${BASH_SOURCE[0]}" tmp
+  outside_git_tree "$dir" || fail 'Install directory must be outside Git repositories.'
+  [ ! -L "$target" ] || fail 'LaptopBuddy executable is a symlink; refusing to replace it.'
+  if [ -e "$target" ]; then
+    [ -f "$target" ] && cmp -s "$src" "$target" || fail 'A different LaptopBuddy executable is already installed; use its update command.'
+    if [ ! -x "$target" ]; then chmod 700 "$target"; fi
+    return
+  fi
+  [ -f "$src" ] || fail 'Run bootstrap from a saved LaptopBuddy script.'
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.laptopbuddy-install.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cp "$src" "$tmp"
+  chmod 700 "$tmp"
+  [ ! -e "$target" ] && [ ! -L "$target" ] || fail 'Install target appeared; no overwrite.'
+  mv "$tmp" "$target"
+  trap - EXIT
+  printf 'LaptopBuddy command installed: %s\n' "$target"
+}
+
+insert_shell_alias() {
+  local line terminated
+  while :; do
+    terminated=1
+    IFS= read -r line || terminated=0
+    [ "$terminated" = 1 ] || [ -n "$line" ] || break
+    if [ "$line" = '# <<< LaptopBuddy managed zsh <<<' ]; then
+      shell_alias
+    fi
+    if [ "$terminated" = 1 ]; then
+      printf '%s\n' "$line"
+    else
+      printf '%s' "$line"
+      break
+    fi
+  done
+}
+
+shell_setup() {
+  require_init
+  local rc="$HOME/.zshrc" block tmp existing backup zd migration=0
+  [ -x /bin/zsh ] || fail 'Native zsh unavailable.'
+  # zsh can select another startup directory through .zshenv. Discover it
+  # using native noninteractive zsh rather than writing to the wrong location.
+  zd=$(/bin/zsh -c 'print -r -- "${ZDOTDIR:-$HOME}"') || fail 'Cannot determine zsh startup directory.'
+  [ "$zd" = "$HOME" ] || fail 'Custom ZDOTDIR detected; existing shell configuration left unchanged.'
+  [ ! -L "$rc" ] || fail '.zshrc is a symlink; existing shell configuration left unchanged.'
+  [ ! -e "$rc" ] || [ -f "$rc" ] || fail '.zshrc is not a regular file.'
+  [ ! -L "$APPROVED" ] && [ ! -L "$TRIAL" ] || fail 'Managed shell file is a symlink.'
+  install_local_command
+  if [ ! -e "$APPROVED" ]; then
+    printf '%s\n' '# LaptopBuddy approved zsh customizations.' '# Use laptopbuddy shell try to evaluate changes before making them permanent.' > "$APPROVED"
+  fi
+  /bin/zsh -n "$APPROVED" || fail 'Approved zsh configuration has a syntax error.'
+  block=$(shell_block)
+  if [ -f "$rc" ] && grep -Fq 'LaptopBuddy managed zsh' "$rc"; then
+    existing=$(sed -n '/^# >>> LaptopBuddy managed zsh >>>$/,/^# <<< LaptopBuddy managed zsh <<<$/p' "$rc")
+    [ "$(grep -Fc 'LaptopBuddy managed zsh' "$rc")" -eq 2 ] || fail 'Managed zsh block modified; leaving .zshrc unchanged.'
+    if [ "$existing" = "$block" ]; then
+      printf 'LaptopBuddy zsh alias and startup hook already installed.\n'
+      return
+    elif [ "$existing" = "$(shell_block legacy)" ]; then
+      migration=1
+    else
+      fail 'Managed zsh block modified; leaving .zshrc unchanged.'
+    fi
+  fi
+  tmp=$(mktemp "$HOME/.zshrc.laptopbuddy.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  if [ -f "$rc" ]; then cp -p "$rc" "$tmp"; fi
+  if [ "$migration" = 1 ]; then
+    # The older block was matched exactly; insert only the new alias line
+    # using Bash builtins, avoiding platform-specific awk/sed differences.
+    insert_shell_alias < "$rc" > "$tmp"
+  else
+    printf '\n%s\n' "$block" >> "$tmp"
+  fi
+  /bin/zsh -n "$tmp" || fail 'Existing or proposed .zshrc has a syntax error; no change made.'
+  if [ -f "$rc" ]; then
+    mkdir -p "$ROOT/local/backups"
+    backup=$(mktemp "$ROOT/local/backups/zshrc.XXXXXX")
+    cp -p "$rc" "$backup"
+    printf 'Original .zshrc backed up: %s\n' "$backup"
+  fi
+  mv "$tmp" "$rc"
+  trap - EXIT
+  printf 'LaptopBuddy zsh alias and startup hook installed; available in new Terminal tabs.\n'
+}
+
+shell_command() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: shell [setup|status|try|promote|discard]'
+  local action=${1:-status} tmp editor backup
+  if [ "$action" = setup ]; then shell_setup; return; fi
+  [ -f "$APPROVED" ] && [ ! -L "$APPROVED" ] && [ ! -L "$TRIAL" ] || fail 'Run bootstrap to set up zsh first.'
+  case "$action" in
+    status)
+      printf 'Approved zsh: %s\n' "$APPROVED"
+      if [ -f "$TRIAL" ]; then
+        printf 'Active trial: %s (local only). Diff from approved:\n' "$TRIAL"
+        diff -u "$APPROVED" "$TRIAL" || [ "$?" = 1 ]
+      else printf 'No active trial.\n'; fi
+      ;;
+    try)
+      mkdir -p "$ROOT/local"
+      tmp=$(mktemp "$ROOT/local/.zsh-trial.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
+      if [ -f "$TRIAL" ]; then cp "$TRIAL" "$tmp"; else cp "$APPROVED" "$tmp"; fi
+      editor=${VISUAL:-${EDITOR:-nano}}
+      "$editor" "$tmp" || fail 'Editor did not complete; current configuration unchanged.'
+      if ! /bin/zsh -n "$tmp"; then
+        mkdir -p "$ROOT/local/backups"
+        backup=$(mktemp "$ROOT/local/backups/zsh.invalid.XXXXXX")
+        mv "$tmp" "$backup"
+        fail "Trial has a syntax error; current configuration unchanged. Edits saved at $backup."
+      fi
+      mv "$tmp" "$TRIAL"
+      trap - EXIT
+      printf 'Local trial saved. Open a new Terminal tab to evaluate it. Use shell promote or shell discard.\n'
+      ;;
+    promote)
+      [ -f "$TRIAL" ] || fail 'No active trial.'
+      /bin/zsh -n "$TRIAL" || fail 'Trial has a syntax error.'
+      mkdir -p "$ROOT/local/backups"
+      backup=$(mktemp "$ROOT/local/backups/zsh.approved.XXXXXX")
+      cp "$APPROVED" "$backup"
+      tmp=$(mktemp "$ROOT/desired/.zsh.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
+      cp "$TRIAL" "$tmp"
+      mv "$tmp" "$APPROVED"
+      rm "$TRIAL"
+      trap - EXIT
+      printf 'Trial promoted to approved zsh configuration.\n'
+      publish
+      ;;
+    discard)
+      [ -f "$TRIAL" ] || fail 'No active trial.'
+      mkdir -p "$ROOT/local/backups"
+      backup=$(mktemp "$ROOT/local/backups/zsh.trial.XXXXXX")
+      mv "$TRIAL" "$backup"
+      printf 'Trial discarded (backup: %s). New Terminal tabs use approved configuration.\n' "$backup"
+      ;;
+    *) fail 'Usage: shell [setup|status|try|promote|discard]';;
+  esac
+}
+
+# Never create/publish an empty baseline over an existing recovery history
+# without a deliberate choice. In interactive bootstrap, select a known snapshot.
+# Shell code requires explicit review and confirmation before restoration.
+recover_before_bootstrap() {
+  [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || return 0
+  [ -d "$ICLOUD_DEST" ] && [ ! -L "$ICLOUD_DEST" ] || return 0
+  outside_git_tree "$ICLOUD_DEST" || fail 'iCloud recovery location is not outside a Git repository; use a private folder.'
+  local file choice i count=0
+  local candidates=()
+  for file in "$ICLOUD_DEST"/LaptopBuddy-*/permanent.tsv; do
+    [ -f "$file" ] && [ ! -L "$file" ] && [ ! -L "${file%/*}" ] || continue
+    candidates[$count]="$file"
+    count=$((count+1))
+  done
+  [ "$count" -gt 0 ] || return 0
+  printf 'Existing iCloud recovery snapshots found. Your local register is empty.\n'
+  for ((i=count-1; i>=0; i--)); do
+    file=${candidates[$i]%/*}
+    printf '  %d) %s\n' "$((count-i))" "${file##*/}"
+  done
+  printf '  0) Start a separate new baseline\n'
+  [ -t 0 ] || fail 'Start bootstrap in Terminal to choose a recovery snapshot; none was selected.'
+  printf 'Choose a snapshot (or 0 for a new baseline): '
+  IFS= read -r choice || fail 'No recovery choice made.'
+  case "$choice" in 0) printf 'Starting a new baseline; existing snapshots will not be overwritten.\n'; return;; esac
+  [[ "$choice" =~ ^[1-9][0-9]*$ ]] && [ "${#choice}" -lt 6 ] && [ "$choice" -le "$count" ] || fail 'Invalid snapshot selection; rerun bootstrap.'
+  import_snapshot "${candidates[$((count-choice))]}"
+}
+
+# Resolve the conventional iCloud Drive root on every invocation. Never create
+# the root itself: its absence may mean iCloud is disabled or inaccessible.
+# A successful local copy does not prove that Apple's cloud upload finished.
+cloud_copy() {
+  local source=$1 dest="$ICLOUD_DEST/${1##*/}" tmp kind=${2:-snapshot}
+  local files=()
+  if [ "$kind" = legacy ]; then
+    files=(legacy-profile.ps1.txt repositories.txt manifest.sha256)
+  else
+    files=(zsh.zsh manifest.sha256 permanent.tsv)
+  fi
+  if [ ! -d "$ICLOUD_ROOT" ]; then
+    printf 'iCloud Drive root is not available to Terminal.\n' >&2
+    return 1
+  fi
+  if ! outside_git_tree "$ICLOUD_DEST" || ! outside_git_tree "$dest"; then
+    printf 'iCloud destination is not a safe directory outside Git repositories; local snapshot retained.\n' >&2
+    return 1
+  fi
+  if [ -L "$ICLOUD_DEST" ]; then
+    printf 'iCloud LaptopBuddy folder is a symlink; refusing unexpected destination.\n' >&2
+    return 1
+  fi
+  if [ ! -d "$ICLOUD_DEST" ]; then
+    if ! mkdir "$ICLOUD_DEST" 2>/dev/null && [ ! -d "$ICLOUD_DEST" ]; then
+      printf 'Cannot create the iCloud LaptopBuddy folder. Check iCloud Drive access.\n' >&2
+      return 1
+    fi
+  fi
+  if [ -L "$dest" ]; then
+    printf 'Cloud snapshot destination is a symlink; refusing to write.\n' >&2
+    return 1
+  fi
+  if [ ! -d "$dest" ]; then
+    if ! mkdir "$dest" 2>/dev/null && [ ! -d "$dest" ]; then
+      printf 'Cannot create the iCloud snapshot folder.\n' >&2
+      return 1
+    fi
+  fi
+  # Check existing files before changing anything. Never overwrite a conflict.
+  local name
+  for name in "${files[@]}"; do
+    if [ -L "$dest/$name" ] || { [ -e "$dest/$name" ] && ! cmp -s "$source/$name" "$dest/$name"; }; then
+      printf 'Cloud snapshot conflict; existing cloud file left unchanged.\n' >&2
+      return 1
+    fi
+  done
+  # Copy the data file last so interrupted uploads are not offered as complete.
+  for name in "${files[@]}"; do
+    [ -f "$source/$name" ] || continue
+    if [ -f "$dest/$name" ]; then continue; fi
+    tmp=$(mktemp "$dest/.copy.XXXXXX") || return 1
+    if ! cp "$source/$name" "$tmp" || ! cmp -s "$source/$name" "$tmp" || ! mv -n "$tmp" "$dest/$name"; then
+      rm -f "$tmp"
+      return 1
+    fi
+    rm -f "$tmp"
+  done
+  if [ "$kind" = legacy ]; then
+    legacy_matches "$source" "$dest" || return 1
+  else
+    snapshot_matches "$source" "$dest" || return 1
+  fi
+  printf 'iCloud Drive copy verified locally: %s\n' "$dest"
+}
+
+# One-time migration of the old public Windows configuration. Keep these
+# source files inert: the historic PowerShell profile contains a Git publisher.
+# Do not invoke PowerShell, clone repositories, or execute the archived text.
+legacy_manifest() {
+  (cd "$1" && shasum -a 256 legacy-profile.ps1.txt repositories.txt)
+}
+
+legacy_valid() {
+  local dir=$1 name actual
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  for name in legacy-profile.ps1.txt repositories.txt manifest.sha256; do
+    [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] || return 1
+  done
+  actual=$(legacy_manifest "$dir") || return 1
+  [ -n "$actual" ] && [ "$actual" = "$(cat "$dir/manifest.sha256")" ]
+}
+
+legacy_matches() {
+  local a=$1 b=$2 name
+  legacy_valid "$a" && legacy_valid "$b" || return 1
+  for name in legacy-profile.ps1.txt repositories.txt manifest.sha256; do
+    cmp -s "$a/$name" "$b/$name" || return 1
+  done
+}
+
+publish_legacy() {
+  [ -e "$LEGACY_ARCHIVE" ] || return 0
+  if ! outside_git_tree "$LEGACY_ARCHIVE" || ! legacy_valid "$LEGACY_ARCHIVE"; then
+    printf 'Legacy archive is invalid; nothing copied.\n' >&2
+    return 1
+  fi
+  if cloud_copy "$LEGACY_ARCHIVE" legacy; then
+    printf 'Windows legacy archive: iCloud Drive copy verified locally; Apple cloud upload is not verified.\n'
+  else
+    printf 'Windows legacy archive: iCloud publication pending; local archive retained.\n'
+    return 1
+  fi
+}
+
+archive_windows() {
+  require_init
+  local stage cloud="$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}" base
+  outside_git_tree "$LEGACY_ARCHIVE" || fail 'Unsafe legacy archive destination.'
+  if [ ! -e "$LEGACY_ARCHIVE" ]; then
+    stage=$(mktemp -d "$ROOT/exports/.legacy.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    if [ -e "$cloud" ] || [ -L "$cloud" ]; then
+      outside_git_tree "$cloud" && legacy_valid "$cloud" || fail 'Existing iCloud legacy archive is incomplete or unsafe; no overwrite.'
+      cp "$cloud/legacy-profile.ps1.txt" "$cloud/repositories.txt" "$cloud/manifest.sha256" "$stage/"
+      legacy_valid "$stage" || fail 'Legacy archive changed during recovery; retry.'
+    else
+      base="https://raw.githubusercontent.com/zackJKnight/LaptopBuddy/$LEGACY_REF"
+      curl --proto '=https' --proto-redir '=https' -fsSL "$base/Microsoft.PowerShell_profile.ps1" -o "$stage/legacy-profile.ps1.txt" || fail 'Could not retrieve legacy Windows profile. No archive created.'
+      curl --proto '=https' --proto-redir '=https' -fsSL "$base/repoList.txt" -o "$stage/repositories.txt" || fail 'Could not retrieve legacy repository list. No archive created.'
+      [ -s "$stage/legacy-profile.ps1.txt" ] && [ -s "$stage/repositories.txt" ] || fail 'Legacy source files are empty.'
+      legacy_manifest "$stage" > "$stage/manifest.sha256"
+    fi
+    [ ! -e "$LEGACY_ARCHIVE" ] || fail 'Legacy archive appeared during import; retry.'
+    mv "$stage" "$LEGACY_ARCHIVE"
+    trap - EXIT
+  fi
+  legacy_valid "$LEGACY_ARCHIVE" || fail 'Local Windows legacy archive is incomplete or altered; no overwrite.'
+  printf 'Legacy Windows configuration archived as text: %s\n' "$LEGACY_ARCHIVE"
+  publish_legacy || return 75
+  printf 'No archived code executed. Confirm the archive is safely in iCloud before removing the public originals.\n'
+}
+
+snapshot_manifest() {
+  (cd "$1" && shasum -a 256 permanent.tsv && {
+    if [ -f zsh.zsh ]; then shasum -a 256 zsh.zsh; fi
+  })
+}
+
+snapshot_valid() {
+  local dir=$1 name actual
+  [ ! -L "$dir" ] || return 1
+  for name in permanent.tsv zsh.zsh manifest.sha256; do
+    [ ! -L "$dir/$name" ] || return 1
+  done
+  [ -f "$dir/permanent.tsv" ] || return 1
+  if [[ "${dir##*/}" == LaptopBuddy-v2-* ]] || [ -e "$dir/manifest.sha256" ] || [ -e "$dir/zsh.zsh" ]; then
+    [ -f "$dir/manifest.sha256" ] || return 1
+    actual=$(snapshot_manifest "$dir") || return 1
+    [ -n "$actual" ] && [ "$actual" = "$(cat "$dir/manifest.sha256")" ] || return 1
+  fi
+}
+
+snapshot_matches() {
+  local a=$1 b=$2 name
+  snapshot_valid "$a" && snapshot_valid "$b" || return 1
+  for name in permanent.tsv zsh.zsh manifest.sha256; do
+    if [ -e "$a/$name" ] || [ -e "$b/$name" ]; then
+      cmp -s "$a/$name" "$b/$name" || return 1
+    fi
+  done
+}
+
+write_snapshot() {
+  local dir=$1
+  { printf '%s\n' "$HEADER"; awk -F '\t' 'NR>1 && $2=="permanent"' "$REGISTER" | LC_ALL=C sort; } > "$dir/permanent.tsv"
+  if [ -e "$APPROVED" ]; then
+    [ -f "$APPROVED" ] && [ ! -L "$APPROVED" ] || fail 'Approved zsh file is not a regular file.'
+    /bin/zsh -n "$APPROVED" || fail 'Approved zsh configuration has a syntax error; not published.'
+    cp "$APPROVED" "$dir/zsh.zsh"
+  fi
+  snapshot_manifest "$dir" > "$dir/manifest.sha256"
+}
+
+latest_snapshot() {
+  local name
+  [ -f "$LATEST" ] || return 1
+  name=$(cat "$LATEST")
+  case "$name" in LaptopBuddy-*/*|LaptopBuddy-*/../*|'') return 1;; LaptopBuddy-*) :;; *) return 1;; esac
+  [ -f "$ROOT/exports/$name/permanent.tsv" ] || return 1
+  printf '%s\n' "$ROOT/exports/$name"
+}
+
+publish() {
+  require_init
+  mkdir -p "$ROOT/exports" "$ROOT/storage"
+  local tmp snapshot marker
+  tmp=$(mktemp -d "$ROOT/exports/.snapshot.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  write_snapshot "$tmp"
+  snapshot=$(latest_snapshot || true)
+  if [ -n "$snapshot" ] && snapshot_matches "$tmp" "$snapshot"; then
+    rm -rf "$tmp"
+    printf 'Approved intent unchanged; reusing local snapshot.\n'
+  else
+    snapshot="$ROOT/exports/LaptopBuddy-v2-$(date -u '+%Y%m%dT%H%M%SZ')-${tmp##*.}"
+    [ ! -e "$snapshot" ] || fail 'Snapshot name collision.'
+    mv "$tmp" "$snapshot"
+    marker=$(mktemp "$ROOT/storage/.latest.XXXXXX")
+    printf '%s\n' "${snapshot##*/}" > "$marker"
+    mv "$marker" "$LATEST"
+  fi
+  trap - EXIT
+  printf 'Local recovery snapshot: %s\n' "$snapshot"
+  if cloud_copy "$snapshot"; then
+    printf 'iCloud Drive copy is available locally; Apple cloud upload is not verified.\n'
+  else
+    printf 'iCloud publication pending. Local snapshot retained; retry with laptopbuddy publish (or bootstrap).\n'
+    printf 'If macOS denies Terminal access, copy the local snapshot folder in Finder.\n'
+  fi
+  publish_legacy || :
+}
+
+storage_status() {
+  require_init
+  local snapshot
+  printf 'Private durable storage: iCloud Drive; local working state and recovery cache.\n'
+  printf 'Local snapshots: %s/exports\n' "$ROOT"
+  printf 'iCloud destination: %s\n' "$ICLOUD_DEST"
+  printf 'Storage checks compare local files only.\n'
+  snapshot=$(latest_snapshot || true)
+  if [ -z "$snapshot" ]; then
+    printf 'No published local snapshot yet.\n'
+  elif snapshot_matches "$snapshot" "$ICLOUD_DEST/${snapshot##*/}"; then
+    printf 'Latest snapshot: iCloud Drive copy matches local data.\n'
+  else
+    printf 'Latest snapshot: local only or iCloud copy unavailable/conflicting.\n'
+  fi
+  if [ -e "$LEGACY_ARCHIVE" ]; then
+    if legacy_matches "$LEGACY_ARCHIVE" "$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}"; then
+      printf 'Windows legacy archive: iCloud copy matches local archive.\n'
+    else
+      printf 'Windows legacy archive: local only or iCloud copy unavailable/conflicting.\n'
+    fi
+  fi
+}
+
+export_snapshot() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: export [DIRECTORY]'
+  local dest="${1:-$ROOT/exports}" snapshot
+  [ -d "$dest" ] || fail 'Destination directory must already exist. Use local export and Finder if iCloud is inaccessible.'
+  outside_git_tree "$dest" || fail 'Export destination must be a safe directory outside Git repositories.'
+  snapshot=$(mktemp -d "$dest/LaptopBuddy-v2-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX") || fail 'Cannot write destination. Try a local export and copy it in Finder.'
+  write_snapshot "$snapshot"
+  printf 'Permanent-only snapshot: %s/permanent.tsv\n' "$snapshot"
+  printf 'Confirm its upload in Finder if the destination is iCloud.\n'
+}
+
+import_snapshot() {
+  require_init
+  [ "$#" -eq 1 ] || fail 'Usage: import PERMANENT.tsv'
+  local file="$1" tmp dir choice staged
+  [ -f "$file" ] || fail 'Snapshot not readable.'
+  [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || fail 'Register is not empty; no automatic merge or overwrite.'
+  dir=$(dirname "$file")
+  # Review only the exact locally staged bytes. A cloud checksum detects
+  # incomplete sync, not authenticity. Arbitrary old TSV exports are data only.
+  staged=$(mktemp -d "$ROOT/desired/.import.XXXXXX")
+  trap 'rm -rf "$staged"' EXIT
+  tmp="$staged/permanent.tsv"
+  cp "$file" "$tmp" || fail 'Cannot copy snapshot.'
+  if [ "${file##*/}" = permanent.tsv ]; then
+    snapshot_valid "$dir" || fail 'Incomplete or altered snapshot; no import performed.'
+    if [ -f "$dir/manifest.sha256" ]; then
+      cp "$dir/manifest.sha256" "$staged/manifest.sha256"
+      if [ -f "$dir/zsh.zsh" ]; then cp "$dir/zsh.zsh" "$staged/zsh.zsh"; fi
+      snapshot_valid "$staged" || fail 'Snapshot changed during recovery; retry.'
+    fi
+  fi
+  [ "$(head -n 1 "$tmp")" = "$HEADER" ] || fail 'Unsupported snapshot header.'
+  awk -F '\t' 'NR==1 {next} NF!=5 || $1!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2!="permanent" || $3!~/^(apple|command|brew-formula|brew-cask|macports|application|manual|official|fnm-node)$/ || $4=="" || /\r/ || seen[$1]++ || bindings[$3 SUBSEP $4]++ {bad=1} END {exit bad}' "$tmp" || fail 'Invalid snapshot records.'
+  if [ -f "$staged/zsh.zsh" ]; then
+    [ ! -e "$APPROVED" ] && [ ! -L "$APPROVED" ] || fail 'Approved zsh configuration already exists; no overwrite.'
+    /bin/zsh -n "$staged/zsh.zsh" || fail 'Restored shell configuration has a syntax error.'
+    [ -t 0 ] || fail 'Interactive Terminal review is required to restore shell code.'
+    printf 'Review the following shell code before it can run in new Terminal tabs:\n'
+    cat -v "$staged/zsh.zsh"
+    printf '\nRestore this approved zsh configuration? Type yes: '
+    IFS= read -r choice || fail 'No confirmation.'
+    [ "$choice" = yes ] || fail 'Shell restore declined.'
+    mv "$staged/zsh.zsh" "$APPROVED"
+  fi
+  mv "$tmp" "$REGISTER"
+  rm -rf "$staged"
+  trap - EXIT
+  printf 'Imported approved intent. No software installed.\n'
+
+}
+
+# Profile providers are fixed, not user-supplied URLs or executable text.
+approved_package() {
+  PROVIDER="$1" PACKAGE="$2" awk -F '\t' 'NR>1 && $2=="permanent" && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"
+}
+tool_path() {
+  local name=$1 manager path managers
+  # Resolve the explicitly approved manager first. Do not silently configure
+  # Node through a different, experimental fnm installation.
+  if approved_package macports "$name"; then managers=port
+  elif approved_package brew-formula "$name"; then managers=brew
+  else managers='port brew'; fi
+  for manager in $managers; do
+    path=$(manager_path "$manager" || true)
+    if [ -n "$path" ] && [ -x "${path%/*}/$name" ]; then
+      printf '%s\n' "${path%/*}/$name"; return
+    fi
+  done
+  if [ "$managers" = port ] || [ "$managers" = brew ]; then return 1; fi
+  for path in "/usr/local/bin/$name" "$HOME/.local/bin/$name"; do
+    if [ -x "$path" ]; then printf '%s\n' "$path"; return; fi
+  done
+  type -P "$name"
+}
+vscode_app() {
+  local app
+  for app in "/Applications/Visual Studio Code.app" "$HOME/Applications/Visual Studio Code.app"; do
+    if [ -x "$app/Contents/Resources/app/bin/code" ]; then printf '%s\n' "$app"; return; fi
+  done
+  return 1
+}
+official_present() {
+  case "$1" in
+    macports) manager_path port >/dev/null;;
+    homebrew) manager_path brew >/dev/null;;
+    powershell) [ -x /usr/local/bin/pwsh ] && /usr/local/bin/pwsh -NoLogo -NoProfile -NonInteractive -Command 'exit 0' >/dev/null 2>&1;;
+    vscode) vscode_app >/dev/null;;
+    *) return 1;;
+  esac
+}
+node_present() {
+  local fnm version
+  fnm=$(tool_path fnm) || return 1
+  version=$("$fnm" exec --using=default node --version 2>/dev/null) || return 1
+  case "$version" in "v$1."*) return 0;; *) return 1;; esac
+}
+profile_observations() {
+  local provider package
+  while IFS=$'\t' read -r provider package; do
+    case "$provider" in
+      official) if official_present "$package"; then printf 'official\t%s\n' "$package"; fi;;
+      fnm-node) if restorable_name "$provider" "$package" && node_present "$package"; then printf 'fnm-node\t%s\n' "$package"; fi;;
+    esac
+  done < <(awk -F '\t' 'NR>1 && ($3=="official" || $3=="fnm-node") {print $3 "\t" $4}' "$REGISTER")
+}
+run_admin() {
+  if [ -t 0 ]; then sudo "$@"; else sudo -n "$@"; fi
+}
+download_vendor() {
+  /usr/bin/curl --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 900 -fLSs "$1" -o "$2"
+}
+# Pin signed package installers to reviewed vendor releases. Installer URLs
+# and expected publisher identities are generic code, not personal state.
+install_official() (
+  local package=$1 tmp mount='' arch os release url name team sha='' actual sig app target staged
+  [ "$(uname -s)" = Darwin ] || fail 'Vendor installation requires macOS.'
+  arch=$(uname -m)
+  case "$arch" in x86_64) arch=x64;; arm64) :;; *) fail 'Unsupported Mac architecture.';; esac
+  if official_present "$package"; then return 0; fi
+  case "$package" in
+    macports)
+      os=$(sw_vers -productVersion); os=${os%%.*}
+      case "$os" in
+        26) release=26-Tahoe; sha=588f14ccd3c6199559a070a80e6cddd6871721a08cc434775bf54378fd667910;;
+        27) release=27-GoldenGate; sha=e81cc182808a7c94f72a2121c7c7cabc9f135b88b9a88d477635f0912826da7e;;
+        15) release=15-Sequoia; sha=87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63;;
+        14) release=14-Sonoma; sha=6e6e8a96f051035b34bf5e4c48f889370056f6139f05029dbc20bedfd1b65c4a;;
+        *) fail 'No reviewed MacPorts installer for this macOS version.';;
+      esac
+      name="MacPorts-2.12.7-$release.pkg"
+      url="https://github.com/macports/macports-base/releases/download/v2.12.7/$name"
+      team=QTA3A3B7F3;;
+    powershell)
+      name="powershell-7.6.8-osx-$arch.pkg"
+      url="https://github.com/PowerShell/PowerShell/releases/download/v7.6.8/$name"
+      team=UBF8T346G9
+      case "$arch" in
+        x64) sha=5fe50da19a57039fd19aab0109ecf3a0eb4c6a8f9e7e2355a81b6e6c9b05e83d;;
+        arm64) sha=b939d0e954d219571bb670517ad1d1ea06127aff9e9a36343c687ffc00407eab;;
+      esac;;
+    vscode)
+      name=vscode-download
+      case "$arch" in x64) release=darwin;; arm64) release=darwin-arm64;; esac
+      url="https://update.code.visualstudio.com/latest/$release/stable";;
+    homebrew)
+      [ "$arch" != x64 ] || fail 'New Intel Homebrew installs are not offered; use MacPorts.'
+      name=brew-install.sh
+      url=https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh;;
+    *) fail 'No reviewed official installer for this item.';;
+  esac
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/laptopbuddy-vendor.XXXXXX") || fail 'Cannot stage vendor download.' 
+  trap 'if [ -n "$mount" ]; then /usr/bin/hdiutil detach "$mount" >/dev/null 2>&1 || :; fi; rm -rf "$tmp"' EXIT
+  printf 'Downloading %s from its official distribution channel...\n' "$package"
+  download_vendor "$url" "$tmp/$name" || fail 'Download failed; permanent intent retained.'
+  case "$package" in
+    macports|powershell)
+      if [ -n "$sha" ]; then
+        actual=$(/usr/bin/shasum -a 256 "$tmp/$name"); actual=${actual%% *}
+        [ "$actual" = "$sha" ] || fail 'Vendor checksum does not match.'
+      fi
+      sig=$(LC_ALL=C /usr/sbin/pkgutil --check-signature "$tmp/$name") || fail 'Installer signature verification failed.'
+      printf '%s\n' "$sig" | grep -Eq "Developer ID Installer:.*\\($team\\)" || fail 'Installer publisher does not match the expected identity.'
+      /usr/sbin/spctl --assess --type install "$tmp/$name" || fail 'macOS rejected the installer.'
+      run_admin /usr/sbin/installer -pkg "$tmp/$name" -target / || fail 'Installer failed or was cancelled.'
+      if [ "$package" = macports ]; then
+        local port
+        port=$(manager_path port) || fail 'MacPorts installer ran but port was not found.'
+        run_admin "$port" selfupdate || fail 'MacPorts installed but its package index could not update.'
+      fi;;
+    vscode)
+      mkdir "$tmp/extracted"
+      # Microsoft has distributed both disk images and zip archives.
+      if /usr/bin/hdiutil imageinfo "$tmp/$name" >/dev/null 2>&1; then
+        mkdir "$tmp/mount"
+        /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$tmp/mount" "$tmp/$name" >/dev/null || fail 'Cannot mount VS Code image.'
+        mount="$tmp/mount"
+        app="$mount/Visual Studio Code.app"
+      else
+        /usr/bin/ditto -x -k "$tmp/$name" "$tmp/extracted" || fail 'Cannot extract VS Code archive.'
+        app="$tmp/extracted/Visual Studio Code.app"
+      fi
+      [ -d "$app" ] && [ ! -L "$app" ] || fail 'VS Code bundle missing.'
+      /usr/bin/codesign --verify --deep --strict -R 'anchor apple generic and certificate leaf[subject.OU] = "UBF8T346G9" and identifier "com.microsoft.VSCode"' "$app" || fail 'VS Code signature or publisher mismatch.'
+      /usr/sbin/spctl --assess --type execute "$app" || fail 'macOS rejected VS Code.'
+      target="$HOME/Applications/Visual Studio Code.app"
+      outside_git_tree "$HOME/Applications" || fail 'Applications directory must not be a Git working tree.'
+      [ ! -e "$target" ] && [ ! -L "$target" ] || fail 'Existing VS Code bundle left unchanged.'
+      mkdir -p "$HOME/Applications"
+      staged=$(mktemp -d "$HOME/Applications/.laptopbuddy-vscode.XXXXXX")
+      if ! /usr/bin/ditto "$app" "$staged/Visual Studio Code.app"; then rm -rf "$staged"; fail 'VS Code copy failed.'; fi
+      if [ -e "$target" ] || [ -L "$target" ]; then rm -rf "$staged"; fail 'Existing VS Code bundle left unchanged.'; fi
+      mv "$staged/Visual Studio Code.app" "$target"
+      rmdir "$staged";;
+    homebrew)
+      [ -t 0 ] || fail 'New Homebrew installation requires interactive Terminal.'
+      /bin/bash -n "$tmp/$name" || fail 'Homebrew installer syntax check failed.'
+      /bin/bash "$tmp/$name" || fail 'Homebrew installation failed or was cancelled.';;
+  esac
+  official_present "$package" || fail 'Installer ran but the requested tool was not detected.'
+)
+install_node() {
+  local fnm major=$1 version
+  restorable_name fnm-node "$major" || fail 'Unsupported Node major.'
+  fnm=$(tool_path fnm) || { printf 'Install the approved fnm package first.\n' >&2; return 1; }
+  if node_present "$major"; then return; fi
+  version=$("$fnm" exec --using="$major" node --version 2>/dev/null || true)
+  case "$version" in "v$major."*) :;; *) "$fnm" install "$major" || return $?;; esac
+  "$fnm" default "$major" || return $?
+  node_present "$major"
+}
+
+# Approved profile shell lines are stored in the same iCloud-backed file as
+# other permanent zsh customizations. No changes to trial or unrelated lines.
+development_shell_block() {
+  cat <<'PROFILE'
+# >>> LaptopBuddy development environment >>>
+typeset -U path PATH
+[[ -d /usr/local/bin ]] && path=(/usr/local/bin "${path[@]}")
+PROFILE
+  if [ "$1" = macports ]; then
+    printf '%s\n' '[[ -d /opt/local/bin ]] && path=(/opt/local/bin /opt/local/sbin "${path[@]}")'
+  else
+    printf '%s\n' '[[ -d /opt/homebrew/bin ]] && path=(/opt/homebrew/bin "${path[@]}")'
+  fi
+  cat <<'PROFILE'
+for _lb_code_app in "/Applications/Visual Studio Code.app" "$HOME/Applications/Visual Studio Code.app"; do
+  if [[ -x "$_lb_code_app/Contents/Resources/app/bin/code" ]]; then
+    path=("$_lb_code_app/Contents/Resources/app/bin" "${path[@]}")
+    break
+  fi
+done
+unset _lb_code_app
+if (( $+commands[fnm] )); then
+  eval "$(fnm env --shell zsh --use-on-cd)"
+fi
+# <<< LaptopBuddy development environment <<<
+PROFILE
+}
+
+develop() {
+  require_init
+  [ "$#" = 0 ] || fail 'Usage: develop'
+  [ -t 0 ] || fail 'Use interactive Terminal for the development setup.'
+  local manager choice node provider package id tmp old block existing backup manager_default node_default
+  local rows=() ids=() providers=() packages=() i row_count=0
+  printf '\nDevelopment setup — permanent and restorable\n'
+  printf '1. MacPorts (recommended for Intel)\n2. Homebrew (existing Intel installation or Apple Silicon)\n'
+  manager_default=1
+  if approved_package official homebrew; then manager_default=2; fi
+  printf 'Package manager [%s]: ' "$manager_default"
+  IFS= read -r choice || return 1
+  choice=${choice:-$manager_default}
+  case "$choice" in
+    1) manager=macports; provider=macports;;
+    2) manager=homebrew; provider=brew-formula
+      if [ "$(uname -m)" = x86_64 ] && ! manager_path brew >/dev/null; then
+        fail 'New Intel Homebrew installs are not recommended or offered. Choose MacPorts instead.'
+      fi;;
+    *) fail 'Choose 1 or 2.';;
+  esac
+  node_default=$(awk -F '\t' 'NR>1 && $2=="permanent" && $3=="fnm-node" {print $4; exit}' "$REGISTER")
+  node_default=${node_default:-24}
+  printf 'Default Node.js LTS major (22, 24, 26) [%s]: ' "$node_default"
+  IFS= read -r node || return 1
+  node=${node:-$node_default}
+  restorable_name fnm-node "$node" || fail 'Choose a supported Node major.'
+  ids=(package-manager vscode powershell fnm node)
+  providers=(official official official "$provider" fnm-node)
+  packages=("$manager" vscode powershell fnm "$node")
+  # Preflight every record before writing anything. Preserve existing one-offs,
+  # evaluations and explicit provider choices; never silently migrate them.
+  for ((i=0;i<${#ids[@]};i++)); do
+    id=${ids[$i]}; provider=${providers[$i]}; package=${packages[$i]}
+    old=$(ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && ($1==ENVIRON["ID"] || ($3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"])) {print $2 "\t" $3 "\t" $4}' "$REGISTER")
+    if [ -n "$old" ]; then
+      [ "$old" = "$(printf 'permanent\t%s\t%s' "$provider" "$package")" ] || fail "Existing intent conflicts with $id; use record to change that decision explicitly."
+    else
+      rows[$row_count]=$(printf '%s\tpermanent\t%s\t%s\t' "$id" "$provider" "$package")
+      row_count=$((row_count+1))
+    fi
+    printf 'Keep: %s (%s:%s)\n' "$id" "$provider" "$package"
+  done
+  [ ! -e "$TRIAL" ] || fail 'Promote or discard the active shell trial before development setup.'
+  block=$(development_shell_block "$manager")
+  if [ -f "$APPROVED" ] && grep -Fq 'LaptopBuddy development environment' "$APPROVED"; then
+    existing=$(sed -n '/^# >>> LaptopBuddy development environment >>>$/,/^# <<< LaptopBuddy development environment <<<$/p' "$APPROVED")
+    [ "$existing" = "$block" ] || fail 'Existing development shell block was edited; leaving it unchanged.'
+    block=''
+  fi
+  printf 'Save these permanent choices to iCloud and offer installation now? [y/N] '
+  IFS= read -r choice || choice=n
+  case "$choice" in y|Y|yes|YES) :;; *) printf 'No changes made.\n'; return;; esac
+  shell_setup
+  if [ -n "$block" ]; then
+    tmp=$(mktemp "$ROOT/desired/.dev-shell.XXXXXX")
+    cp "$APPROVED" "$tmp"
+    printf '\n%s\n' "$block" >> "$tmp"
+    /bin/zsh -n "$tmp" || { rm -f "$tmp"; fail 'Proposed shell configuration is invalid.'; }
+    mkdir -p "$ROOT/local/backups"
+    backup=$(mktemp "$ROOT/local/backups/zsh.develop.XXXXXX")
+    cp -p "$APPROVED" "$backup"
+    mv "$tmp" "$APPROVED"
+  fi
+  if [ "$row_count" -gt 0 ]; then
+    tmp=$(mktemp "$ROOT/desired/.profile.XXXXXX")
+    cat "$REGISTER" > "$tmp"
+    printf '%s\n' "${rows[@]}" >> "$tmp"
+    mv "$tmp" "$REGISTER"
+  fi
+  publish
+  scan
+  restore_from_inventory offer
+}
+
+case "${1:-help}" in
+  init) [ "$#" = 1 ] || fail 'Usage: init'; init;;
+  bootstrap) shift; bootstrap "$@";;
+  scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
+  review) shift; review "$@";;
+  develop) shift; develop "$@";;
+  restore) shift; restore "$@";;
+  status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
+  record) shift; record "$@";;
+  setup) [ "$#" = 1 ] || fail 'Usage: setup'; shell_setup;;
+  shell) shift; shell_command "$@";;
+  publish) [ "$#" = 1 ] || fail 'Usage: publish'; publish;;
+  storage) [ "$#" = 1 ] || fail 'Usage: storage'; storage_status;;
+  archive-windows) [ "$#" = 1 ] || fail 'Usage: archive-windows'; archive_windows;;
+  export) shift; export_snapshot "$@";;
+  import) shift; import_snapshot "$@";;
+  update) [ "$#" = 1 ] || fail 'Usage: update'; update_self;;
+  version|--version) printf '%s\n' "$VERSION";;
+  help|-h|--help) usage;;
+  *) usage >&2; fail "Unknown command: $1";;
+esac

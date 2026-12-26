@@ -1,4 +1,0 @@
-https://github.com/zackJKnight/LaptopBuddy.git
-https://github.com/zackJKnight/Lineup.Coach.git
-https://github.com/zackJKnight/Lineup-Coach-UI.git
-https://github.com/zackJKnight/U8Lineup.git

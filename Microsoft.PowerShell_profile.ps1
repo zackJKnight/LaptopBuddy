@@ -37,25 +37,11 @@ function Get-Remotes {
 
 Write-Output "`r`n*********************** Get-Remotes *** to see the origin of your git repos. ***********************`r`n"
 
-Copy-Item $profile -destination ./LaptopBuddy -Force
-
 function Publish-Buddy {
-    Get-Remotes | Out-File repos:\LaptopBuddy\repoList.txt -Force
-    Push-Location repos:\LaptopBuddy
-    if ((git ls-files) -notcontains "$($($profile).Split('\') | Select-Object -Last 1)") {
-        git add "$($($profile).Split('\') | Select-Object -Last 1)"
-    }
-
-    if ((git ls-files) -notcontains 'repoList.txt') {
-        git add ./repoList.txt
-    }
-    git stage .
-    git commit -m 'Updated pwsh profile.'
-    git push
-    Pop-Location
+    throw 'GitHub publishing is disabled. Keep personal profiles and repository lists in private iCloud Drive storage, not this Git repository.'
 }
 
-Write-Output "`r`n*********************** Publish-Buddy *** to push profile updates and other local config to remote ***********************`r`n"
+Write-Output 'LaptopBuddy: publishing personal configuration to GitHub is disabled.'
 
 New-Item Env:\TERM_PROFILE -Value "$Env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\RoamingState\profiles.json"
 Write-Output "Windows Term Settings Env Variable: `$Env:TERM_PROFILE"
