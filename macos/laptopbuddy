@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.5.0
+VERSION=0.6.0
 UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
@@ -26,6 +26,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy bootstrap [--plan|--retry]
   laptopbuddy scan
   laptopbuddy review [--last-scan]
+  laptopbuddy restore [--plan|--apply]
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
   laptopbuddy shell [status|try|promote|discard]
@@ -41,7 +42,8 @@ States: permanent, evaluating, one-off, ignored
 Providers: apple, command, brew-formula, brew-cask, macports, application, manual
 Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
 Scan detects installed tools; review guides classification; record is an explicit decision, never an installer.
-Bootstrap also installs a minimal managed zsh startup hook.
+Bootstrap installs a minimal managed zsh startup hook and offers permanent package restoration.
+Restore previews missing approved items; --apply installs supported packages using an existing manager.
 Publish preserves permanent records and approved zsh configuration locally, then copies them to iCloud when available.
 Export creates an explicit standalone snapshot outside Git repositories.
 GitHub is only a source for program code, never a data destination.
@@ -139,7 +141,7 @@ bootstrap() {
     else
       printf 'Developer tools missing: request Apple installer and pause for required confirmation.\n'
     fi
-    printf 'After developer tools verification, prepare a managed zsh startup hook, save approved intent locally and publish to iCloud if accessible.\n'
+    printf 'After developer tools verification, prepare the managed zsh hook, publish approved intent and offer restoration of missing permanent packages.\n'
     printf 'No changes made.\n'
     return
   fi
@@ -154,10 +156,7 @@ bootstrap() {
   if developer_tools_ready; then
     rm -f "$pending"
     printf 'Developer tools verified: selected Git executable runs successfully.\n'
-    shell_setup
-    scan
-    publish
-    printf 'Bootstrap complete for implemented prerequisites. No other packages installed.\n'
+    finish_bootstrap
     return
   fi
 
@@ -173,10 +172,8 @@ bootstrap() {
   if ! xcode-select --install; then
     if developer_tools_ready; then
       rm -f "$pending"
-      shell_setup
-      scan
-      publish
-      printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
+      printf 'Developer tools verified.\n'
+      finish_bootstrap
       return
     fi
     fail 'Apple did not accept the install request. Check for an existing dialog or retry when ready.'
@@ -184,19 +181,44 @@ bootstrap() {
   date -u '+%Y-%m-%dT%H:%M:%SZ' > "$pending"
   if developer_tools_ready; then
     rm -f "$pending"
-    shell_setup
-    scan
-    publish
-    printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
+    printf 'Developer tools verified.\n'
+    finish_bootstrap
     return
   fi
   printf 'Installer requested, not yet verified. Complete Apple’s dialog, then rerun bootstrap.\n'
   return 75
 }
 
+finish_bootstrap() {
+  shell_setup
+  scan
+  publish
+  restore_from_inventory offer
+  printf 'Bootstrap complete. See any remaining manual or blocked items above.\n'
+}
+
+# Prefer the manager in the current PATH, then the normal native location.
+# This also handles the Terminal session immediately after a manager install.
+manager_path() {
+  local name=$1 found path
+  found=$(type -P "$name" || true)
+  if [ -n "$found" ] && [ -x "$found" ]; then printf '%s\n' "$found"; return; fi
+  case "$name" in
+    brew)
+      if [ "$(uname -m)" = arm64 ]; then path=/opt/homebrew/bin/brew
+      else path=/usr/local/bin/brew; fi;;
+    port) path=/opt/local/bin/port;;
+    *) return 1;;
+  esac
+  [ -x "$path" ] || return 1
+  printf '%s\n' "$path"
+}
+
 scan() {
   require_init
-  local tmp details tool item lines app dir provider package
+  local tmp details tool item lines app dir provider package brew_path port_path
+  brew_path=$(manager_path brew || true)
+  port_path=$(manager_path port || true)
   tmp=$(mktemp "$ROOT/inventory/.observed.XXXXXX")
   details=$(mktemp "$ROOT/inventory/.system.XXXXXX")
   trap 'rm -f "$tmp" "$details"' EXIT
@@ -210,7 +232,9 @@ scan() {
     if developer_tools_ready; then
       printf 'apple\tcommand-line-tools\n'
     fi
-    for tool in brew port pwsh fnm mise node chezmoi; do
+    [ -z "$brew_path" ] || printf 'command\tbrew\n'
+    [ -z "$port_path" ] || printf 'command\tport\n'
+    for tool in pwsh fnm mise node chezmoi; do
       if command -v "$tool" >/dev/null 2>&1; then
         printf 'command\t%s\n' "$tool"
       fi
@@ -224,14 +248,14 @@ scan() {
       fi
       command -v "$tool" >/dev/null 2>&1 && printf 'command\t%s\n' "$tool" || :
     done < <(awk -F '\t' 'NR>1 && $3=="command" {print $4}' "$REGISTER")
-    if command -v brew >/dev/null 2>&1; then
-      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 brew list --formula) || fail 'Homebrew formula inventory failed; previous scan preserved.'
+    if [ -n "$brew_path" ]; then
+      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 "$brew_path" list --formula) || fail 'Homebrew formula inventory failed; previous scan preserved.'
       while IFS= read -r item; do [ -z "$item" ] || printf 'brew-formula\t%s\n' "$item"; done <<< "$lines"
-      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 brew list --cask) || fail 'Homebrew cask inventory failed; previous scan preserved.'
+      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 "$brew_path" list --cask) || fail 'Homebrew cask inventory failed; previous scan preserved.'
       while IFS= read -r item; do [ -z "$item" ] || printf 'brew-cask\t%s\n' "$item"; done <<< "$lines"
     fi
-    if command -v port >/dev/null 2>&1; then
-      lines=$(port -q installed) || fail 'MacPorts inventory failed; previous scan preserved.'
+    if [ -n "$port_path" ]; then
+      lines=$("$port_path" -q installed) || fail 'MacPorts inventory failed; previous scan preserved.'
       printf '%s\n' "$lines" | awk '/\(active\)/ {print "macports\t" $1}'
     fi
     for dir in /Applications "$HOME/Applications"; do
@@ -360,6 +384,148 @@ update_self() {
   fi
   rm -f "$tmp"
   trap - EXIT
+}
+
+observed_has() {
+  PROVIDER="$1" PACKAGE="$2" awk -F '\t' '$1==ENVIRON["PROVIDER"] && $2==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$OBSERVED"
+}
+
+# Only a concrete unqualified identifier can be passed to an installer.
+# Never pass options, URLs, paths, formulas from arbitrary taps, variants,
+# MacPorts pseudo-portnames, or selectors from a recovery register.
+restorable_name() {
+  local provider=$1 name=$2 lower
+  case "$provider" in
+    brew-formula|brew-cask) [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]*$ ]];;
+    macports)
+      [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+      lower=$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+      case "$lower" in all|current|active|inactive|installed|uninstalled|outdated|obsolete|requested|unrequested|leaves|rleaves|and|or|not) return 1;; esac
+      ;;
+    *) return 1;;
+  esac
+}
+
+restore() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: restore [--plan|--apply]'
+  local mode=${1:---plan}
+  case "$mode" in --plan|--apply) :;; *) fail 'Usage: restore [--plan|--apply]';; esac
+  scan
+  restore_from_inventory "$mode"
+}
+
+restore_from_inventory() {
+  local mode=$1 id provider package note choice brew_path port_path result idx count=0 present=0 blocked=0 manual=0 failed=0
+  local ids=() providers=() packages=()
+  brew_path=$(manager_path brew || true)
+  port_path=$(manager_path port || true)
+  printf '\n=== Permanent restore plan ===\n'
+  while IFS=$'\t' read -r id provider package note <&3; do
+    if observed_has "$provider" "$package"; then
+      printf 'Present: %s (%s:%s)\n' "$id" "$provider" "$package"
+      present=$((present+1))
+      continue
+    fi
+    case "$provider" in
+      brew-formula|brew-cask|macports)
+        if ! restorable_name "$provider" "$package"; then
+          printf 'Manual: %s (%s:%s) — package name needs explicit review.\n' "$id" "$provider" "$package"
+          manual=$((manual+1))
+        elif { [ "$provider" = macports ] && [ -z "$port_path" ]; } ||
+             { [ "$provider" != macports ] && [ -z "$brew_path" ]; }; then
+          printf 'Blocked: %s (%s:%s) — its approved package manager is unavailable.\n' "$id" "$provider" "$package"
+          blocked=$((blocked+1))
+        else
+          printf 'Install: %s (%s:%s)\n' "$id" "$provider" "$package"
+          ids[$count]="$id"; providers[$count]="$provider"; packages[$count]="$package"
+          count=$((count+1))
+        fi
+        ;;
+      apple)
+        if [ "$package" = command-line-tools ]; then
+          printf 'Blocked: %s — run bootstrap for Apple developer tools.\n' "$id"
+          blocked=$((blocked+1))
+        else
+          printf 'Manual: %s (%s:%s) — use the official installer.\n' "$id" "$provider" "$package"
+          manual=$((manual+1))
+        fi
+        ;;
+      *) printf 'Manual: %s (%s:%s) — install from its official source or assign an approved package provider.\n' "$id" "$provider" "$package"
+         manual=$((manual+1));;
+    esac
+  done 3< <(awk -F '\t' 'NR>1 && $2=="permanent" {printf "%s\t%s\t%s\t%s\n",$1,$3,$4,$5}' "$REGISTER")
+  printf 'Present: %s | Ready to install: %s | Blocked: %s | Manual: %s\n' "$present" "$count" "$blocked" "$manual"
+
+  if [ "$count" -eq 0 ]; then
+    printf 'No automatic package installations needed or available.\n'
+    return
+  fi
+  if [ "$mode" = --plan ]; then
+    printf 'No packages installed. Run laptopbuddy restore --apply to install the listed packages.\n'
+    return
+  fi
+  printf 'Package managers may install or update dependencies and request administrator approval.\n'
+  if [ "$mode" = offer ]; then
+    if [ ! -t 0 ]; then
+      printf 'Noninteractive bootstrap: no package installations started. Run laptopbuddy restore --apply to continue.\n'
+      return
+    fi
+    printf 'Install the listed permanent packages now? [y/N] '
+    IFS= read -r choice || choice=n
+    case "$choice" in y|Y|yes|YES) :;; *) printf 'Package installation deferred. Run laptopbuddy restore --apply later.\n'; return;; esac
+  fi
+
+  for ((idx=0; idx<count; idx++)); do
+    id=${ids[$idx]}; provider=${providers[$idx]}; package=${packages[$idx]}
+    # Recheck intent before each installation; no command text from the register
+    # is ever evaluated. Only the manager and exact package identifier are used.
+    if ! ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && $1==ENVIRON["ID"] && $2=="permanent" && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"; then
+      printf 'Skipped %s: approved intent changed.\n' "$id"
+      continue
+    fi
+    printf '\nRestoring %s (%s:%s)...\n' "$id" "$provider" "$package"
+    result=0
+    case "$provider" in
+      brew-formula)
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --formula "$package" || result=$?;;
+      brew-cask)
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --cask "$package" || result=$?;;
+      macports)
+        # An exact single port must exist in the installed manager's index.
+        if [ "$("$port_path" -q info --index --line --name "$package" 2>/dev/null || true)" != "$package" ]; then
+          printf 'MacPorts could not resolve the exact approved name: %s.\n' "$package"
+          result=1
+        elif [ -t 0 ]; then
+          sudo "$port_path" install "$package" || result=$?
+        else
+          sudo -n "$port_path" install "$package" || result=$?
+        fi;;
+    esac
+    if [ "$result" -ne 0 ]; then
+      printf 'Installation failed or was cancelled for %s (exit %s).\n' "$id" "$result" >&2
+      failed=$((failed+1))
+      case "$result" in 130|143) printf 'Restore interrupted; remaining packages deferred.\n'; return "$result";; esac
+    fi
+  done
+
+  # An installer returning success is not proof of restoration.
+  scan
+  printf '\n=== Restore results ===\n'
+  for ((idx=0; idx<count; idx++)); do
+    if observed_has "${providers[$idx]}" "${packages[$idx]}"; then
+      printf 'Observed: %s\n' "${ids[$idx]}"
+    else
+      printf 'Not observed: %s — rerun restore after resolving the installation.\n' "${ids[$idx]}"
+      failed=$((failed+1))
+    fi
+  done
+  [ "$blocked" -eq 0 ] && [ "$manual" -eq 0 ] || printf 'Other blocked/manual items remain. Review the plan for details.\n'
+  if [ "$failed" -gt 0 ]; then
+    printf 'Some installations failed or could not be verified; permanent intent is unchanged.\n'
+    return 1
+  fi
+  printf 'Supported package installations verified by inventory.\n'
 }
 
 status() {
@@ -809,6 +975,7 @@ case "${1:-help}" in
   bootstrap) shift; bootstrap "$@";;
   scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
   review) shift; review "$@";;
+  restore) shift; restore "$@";;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;
   shell) shift; shell_command "$@";;

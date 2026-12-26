@@ -2,7 +2,7 @@
 
 An offline-first, dependency-free starting point for a freshly installed Mac.
 The bootstrap can request Apple’s Command Line Developer Tools installer. It
-does **not** install third-party software or copy arbitrary dotfiles. It
+does not install unapproved third-party software or copy arbitrary dotfiles. It
 adds a minimal managed startup hook to zsh, preserving existing profile content. It automatically publishes approved intent to iCloud Drive
 when accessible, keeping a local snapshot first. It records
 the difference between what is installed and what you intend to restore.
@@ -59,7 +59,9 @@ the Apple Git shim on a fresh system. A full Xcode installation with a usable
 selected Git executable also satisfies this prerequisite.
 
 If you cancelled the dialog, rerun with `bootstrap --retry`. A pending request
-is not success. No sudo or installer-dialog bypass is performed. There are no other automatic installation steps yet.
+is not success. Apple prerequisite setup does not use sudo or bypass installer
+dialogs. After prerequisite setup, bootstrap shows the permanent restore plan
+and offers supported package installations only if you confirm in Terminal.
 
 See [Apple's official installation instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/).
 
@@ -137,6 +139,46 @@ Syntax checks are not a guarantee of safe or working shell code. If a trial
 breaks startup, use a clean shell (`/bin/zsh -f`) and run
 `~/.local/bin/laptopbuddy shell discard`. Ordinary edits outside the managed
 block are preserved but not automatically captured.
+
+## Restore approved software
+
+```sh
+laptopbuddy restore
+laptopbuddy restore --apply
+```
+
+The first command refreshes inventory and previews only the **permanent**
+records. It reports Present, Install, Blocked, and Manual, without installing
+anything. The second command installs eligible missing approved packages
+through the same provider recorded in your private configuration.
+
+Bootstrap automatically shows this plan after restoring the approved zsh
+configuration and checking developer tools. In an interactive Terminal it
+offers to install the eligible packages; in noninteractive mode it previews
+only. Existing installed items are skipped. Evaluating, one-off, ignored,
+and unclassified items are never installation targets. Intent does not change
+during restore. Failed or interrupted installations can be retried, and a
+fresh inventory verifies successful installation.
+
+| Recorded provider | Restore behavior |
+|---|---|
+| Apple command-line-tools | Resumable bootstrap prerequisite |
+| Homebrew formula or cask | Install a concrete named package if Homebrew exists |
+| MacPorts port | Install an exact indexed port if MacPorts exists; administrator authorization may be required |
+| Application, command, manual | Report missing item; use the official installer or explicitly assign an approved package provider |
+
+Package managers may install or change dependencies. LaptopBuddy does not
+install a package manager, add taps, switch providers, install arbitrary URLs,
+upgrade all packages, or uninstall anything. Homebrew restoration is an
+existing-provider option, not an Intel installation recommendation: its
+[official support tiers](https://docs.brew.sh/Support-Tiers) describe the
+planned removal of Intel support. MacPorts is optional; its package availability
+varies by architecture, and source builds are possible.
+
+Restore tracks approved package names, not exact versions or variants;
+application installers and settings beyond the managed zsh configuration
+remain separate. For example, if an application's original provider was
+recorded only as `application`, LaptopBuddy does not guess its installer.
 
 ## Privacy boundary
 
@@ -253,24 +295,26 @@ code as an executable profile without reviewing it.
 - Resumable Apple developer-tools prerequisite bootstrap.
 - Manager-specific inventory for installed Homebrew formulae/casks and active
   MacPorts ports, limited commands, top-level apps, and Apple developer tools.
-- No complete app inventory, dependency graph or automatic migration mapping.
+- Explicit preview and restoration of permanent named packages through an
+  existing package manager; no complete app inventory or automatic provider migration.
 - Managed zsh customizations, local trials, promotion, discard, and reviewed
-  shell recovery. No automatic restore of other software, dotfiles, or
-  application settings yet.
+  shell recovery. Other dotfiles and application settings are not restored yet.
 - No Git history for personal data yet; versioned snapshots are separate from
   the public repository. Never commit personal records or secrets here.
 - Intel Tahoe is the first runtime target; package managers are optional and
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, `bash macos/tests/review.sh`, and `bash macos/tests/update.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, `bash macos/tests/review.sh`, `bash macos/tests/update.sh`, and `bash macos/tests/restore.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
 storage creation, fallback, retry, deduplication and conflict protection,
 managed zsh behavior using real zsh in an isolated test home, and rejection of
 Git-backed storage and export destinations, and migration of synthetic legacy
 configuration without execution or overwriting a conflicting archive, guided
-classification, and atomic updates with a mocked code download.
+classification, atomic updates with a mocked code download, and restore
+planning, explicit provider installs, idempotency, and verification using
+mock package managers.
 The inventory, developer-tools bootstrap, local iCloud Drive publication,
 and managed zsh startup hook have been smoke-tested on macOS. Automated
 privacy guard tests have run in an isolated environment.
