@@ -7,7 +7,10 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.2.0
+VERSION=0.3.0
+ICLOUD_ROOT="${LAPTOPBUDDY_ICLOUD_ROOT:-$HOME/Library/Mobile Documents/com~apple~CloudDocs}"
+ICLOUD_DEST="$ICLOUD_ROOT/LaptopBuddy"
+LATEST="$ROOT/storage/latest-snapshot"
 
 fail() { printf 'LaptopBuddy: %s\n' "$*" >&2; exit 1; }
 usage() {
@@ -19,6 +22,8 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy scan
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
+  laptopbuddy publish
+  laptopbuddy storage
   laptopbuddy export [DIRECTORY]
   laptopbuddy import PERMANENT.tsv
   laptopbuddy version
@@ -27,7 +32,8 @@ States: permanent, evaluating, one-off, ignored
 Providers: apple, command, brew-formula, brew-cask, macports, application, manual
 Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
 Scan detects installed tools; record is an explicit decision, never an installer.
-Export preserves permanent tool records only. Import never installs software.
+Publish preserves permanent records locally, then copies them to iCloud when available.
+Export creates an explicit standalone snapshot. Import never installs software.
 HELP
 }
 require_init() { [ -f "$REGISTER" ] || fail 'Run laptopbuddy init first.'; }
@@ -41,7 +47,7 @@ valid_provider() {
 }
 
 init() {
-  mkdir -p "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports"
+  mkdir -p "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports" "$ROOT/storage"
   if [ ! -e "$REGISTER" ]; then
     (set -C; printf '%s\n' "$HEADER" > "$REGISTER") || fail 'Could not initialize register.'
   fi
@@ -79,7 +85,7 @@ bootstrap() {
   command -v xcode-select >/dev/null 2>&1 || fail 'Apple xcode-select is unavailable.'
   check_devtools_intent
   if [ "$option" = --plan ]; then
-    printf 'Plan: initialize local state if needed and record Apple developer tools as permanent if not recorded.\n'
+    printf 'Plan: initialize local state if needed, offer recovery if iCloud snapshots exist and the register is empty, then record Apple developer tools as permanent if not recorded.\n'
     if developer_tools_ready; then
       printf 'Developer tools are usable; refresh inventory.\n'
     elif [ -f "$pending" ]; then
@@ -87,19 +93,23 @@ bootstrap() {
     else
       printf 'Developer tools missing: request Apple installer and pause for required confirmation.\n'
     fi
+    printf 'After developer tools verification, save approved intent locally and publish to iCloud if accessible.\n'
     printf 'No changes made.\n'
     return
   fi
   init
+  recover_before_bootstrap
+  check_devtools_intent
   existing=$(awk -F '\t' 'NR>1 && $3=="apple" && $4=="command-line-tools" {print $1}' "$REGISTER")
   if [ -z "$existing" ]; then
-    record devtools permanent apple command-line-tools 'Required for Git and development tools'
+    LAPTOPBUDDY_DEFER_PUBLISH=1 record devtools permanent apple command-line-tools 'Required for Git and development tools'
   fi
 
   if developer_tools_ready; then
     rm -f "$pending"
     printf 'Developer tools verified: selected Git executable runs successfully.\n'
     scan
+    publish
     printf 'Bootstrap complete for implemented prerequisites. No other packages installed.\n'
     return
   fi
@@ -117,6 +127,7 @@ bootstrap() {
     if developer_tools_ready; then
       rm -f "$pending"
       scan
+      publish
       printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
       return
     fi
@@ -126,6 +137,7 @@ bootstrap() {
   if developer_tools_ready; then
     rm -f "$pending"
     scan
+    publish
     printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
     return
   fi
@@ -191,7 +203,7 @@ scan() {
 record() {
   require_init
   [ "$#" -ge 4 ] && [ "$#" -le 5 ] || fail 'Usage: record ID STATE PROVIDER PACKAGE [NOTE]'
-  local id=$1 state=$2 provider=$3 package=$4 note=${5:-} tmp
+  local id=$1 state=$2 provider=$3 package=$4 note=${5:-} tmp old_state
   valid_id "$id" || fail 'Invalid ID; use letters, digits, dots, hyphens or underscores.'
   valid_state "$state" || fail 'Invalid state.'
   valid_provider "$provider" || fail 'Invalid provider.'
@@ -201,6 +213,7 @@ record() {
   if ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && $1!=ENVIRON["ID"] && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"; then
     fail 'Another ID already owns this provider/package.'
   fi
+  old_state=$(awk -F '\t' -v id="$id" 'NR>1 && $1==id {print $2}' "$REGISTER")
   tmp=$(mktemp "$ROOT/desired/.tools.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
   awk -F '\t' -v id="$id" 'NR==1 || $1!=id' "$REGISTER" > "$tmp"
@@ -208,6 +221,9 @@ record() {
   mv "$tmp" "$REGISTER"
   trap - EXIT
   printf '%s recorded as %s. No software changed.\n' "$id" "$state"
+  if [ "${LAPTOPBUDDY_DEFER_PUBLISH:-0}" != 1 ] && { [ "$state" = permanent ] || [ "$old_state" = permanent ]; }; then
+    publish
+  fi
 }
 
 status() {
@@ -219,6 +235,148 @@ status() {
   cat "$ROOT/inventory/system.txt"
   awk -F '\t' 'FILENAME==ARGV[1] {if(FNR>1) {key=$3 SUBSEP $4; state[key]=$2} next} {key=$1 SUBSEP $2; printf "%-12s %s:%s\n", (key in state ? state[key] : "unclassified"), $1,$2; seen[key]=1; count++} END {if(!count) print "(no detected items)"; print "\n=== Permanent records not observed ==="; for(key in state) if(state[key]=="permanent" && !(key in seen)) {split(key,a,SUBSEP); print a[1] ":" a[2]; missing++} if(!missing) print "(none)"}' "$REGISTER" "$OBSERVED"
   printf '\nInventory is a limited snapshot; unclassified does not mean unwanted.\n'
+}
+
+# Never create/publish an empty baseline over an existing recovery history
+# without a deliberate choice. In interactive bootstrap, select a known snapshot.
+# This imports data only; it does not yet restore other software or dotfiles.
+recover_before_bootstrap() {
+  [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || return 0
+  [ -d "$ICLOUD_DEST" ] && [ ! -L "$ICLOUD_DEST" ] || return 0
+  local file choice i count=0
+  local candidates=()
+  for file in "$ICLOUD_DEST"/LaptopBuddy-*/permanent.tsv; do
+    [ -f "$file" ] && [ ! -L "$file" ] && [ ! -L "${file%/*}" ] || continue
+    candidates[$count]="$file"
+    count=$((count+1))
+  done
+  [ "$count" -gt 0 ] || return 0
+  printf 'Existing iCloud recovery snapshots found. Your local register is empty.\n'
+  for ((i=count-1; i>=0; i--)); do
+    file=${candidates[$i]%/*}
+    printf '  %d) %s\n' "$((count-i))" "${file##*/}"
+  done
+  printf '  0) Start a separate new baseline\n'
+  [ -t 0 ] || fail 'Start bootstrap in Terminal to choose a recovery snapshot; none was selected.'
+  printf 'Choose a snapshot (or 0 for a new baseline): '
+  IFS= read -r choice || fail 'No recovery choice made.'
+  case "$choice" in 0) printf 'Starting a new baseline; existing snapshots will not be overwritten.\n'; return;; esac
+  [[ "$choice" =~ ^[1-9][0-9]*$ ]] && [ "${#choice}" -lt 6 ] && [ "$choice" -le "$count" ] || fail 'Invalid snapshot selection; rerun bootstrap.'
+  import_snapshot "${candidates[$((count-choice))]}"
+}
+
+# Resolve the conventional iCloud Drive root on every invocation. Never create
+# the root itself: its absence may mean iCloud is disabled or inaccessible.
+# A successful local copy does not prove that Apple's cloud upload finished.
+cloud_copy() {
+  local source=$1 dest="$ICLOUD_DEST/${1##*/}" tmp
+  if [ ! -d "$ICLOUD_ROOT" ]; then
+    printf 'iCloud Drive root is not available to Terminal.\n' >&2
+    return 1
+  fi
+  if [ -L "$ICLOUD_DEST" ]; then
+    printf 'iCloud LaptopBuddy folder is a symlink; refusing unexpected destination.\n' >&2
+    return 1
+  fi
+  if [ ! -d "$ICLOUD_DEST" ]; then
+    if ! mkdir "$ICLOUD_DEST" 2>/dev/null && [ ! -d "$ICLOUD_DEST" ]; then
+      printf 'Cannot create the iCloud LaptopBuddy folder. Check iCloud Drive access.\n' >&2
+      return 1
+    fi
+  fi
+  if [ -L "$dest" ]; then
+    printf 'Cloud snapshot destination is a symlink; refusing to write.\n' >&2
+    return 1
+  fi
+  if [ ! -d "$dest" ]; then
+    if ! mkdir "$dest" 2>/dev/null && [ ! -d "$dest" ]; then
+      printf 'Cannot create the iCloud snapshot folder.\n' >&2
+      return 1
+    fi
+  fi
+  if [ -L "$dest/permanent.tsv" ]; then
+    printf 'Cloud snapshot file is a symlink; refusing to write.\n' >&2
+    return 1
+  fi
+  if [ -e "$dest/permanent.tsv" ]; then
+    if cmp -s "$source/permanent.tsv" "$dest/permanent.tsv"; then
+      printf 'iCloud snapshot already present: %s\n' "$dest"
+      return 0
+    fi
+    printf 'Cloud snapshot conflict; existing cloud file left unchanged.\n' >&2
+    return 1
+  fi
+  tmp=$(mktemp "$dest/.permanent.XXXXXX") || return 1
+  if ! cp "$source/permanent.tsv" "$tmp" || ! cmp -s "$source/permanent.tsv" "$tmp"; then
+    rm -f "$tmp"
+    printf 'Could not copy or verify the iCloud snapshot.\n' >&2
+    return 1
+  fi
+  # No overwrite even if another process creates the target during the copy.
+  if ! mv -n "$tmp" "$dest/permanent.tsv"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+  if ! cmp -s "$source/permanent.tsv" "$dest/permanent.tsv"; then
+    printf 'Cloud snapshot could not be verified.\n' >&2
+    return 1
+  fi
+  printf 'iCloud Drive copy verified locally: %s\n' "$dest"
+}
+
+latest_snapshot() {
+  local name
+  [ -f "$LATEST" ] || return 1
+  name=$(cat "$LATEST")
+  case "$name" in LaptopBuddy-*/*|LaptopBuddy-*/../*|'') return 1;; LaptopBuddy-*) :;; *) return 1;; esac
+  [ -f "$ROOT/exports/$name/permanent.tsv" ] || return 1
+  printf '%s\n' "$ROOT/exports/$name"
+}
+
+publish() {
+  require_init
+  mkdir -p "$ROOT/exports" "$ROOT/storage"
+  local tmp snapshot marker
+  tmp=$(mktemp "$ROOT/exports/.permanent.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  # Sort approved records by logical ID, so a change in row order is not a new revision.
+  { printf '%s\n' "$HEADER"; awk -F '\t' 'NR>1 && $2=="permanent"' "$REGISTER" | LC_ALL=C sort; } > "$tmp"
+  snapshot=$(latest_snapshot || true)
+  if [ -n "$snapshot" ] && cmp -s "$snapshot/permanent.tsv" "$tmp"; then
+    rm -f "$tmp"
+    printf 'Approved intent unchanged; reusing local snapshot.\n'
+  else
+    snapshot=$(mktemp -d "$ROOT/exports/LaptopBuddy-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX")
+    mv "$tmp" "$snapshot/permanent.tsv"
+    marker=$(mktemp "$ROOT/storage/.latest.XXXXXX")
+    printf '%s\n' "${snapshot##*/}" > "$marker"
+    mv "$marker" "$LATEST"
+  fi
+  trap - EXIT
+  printf 'Local recovery snapshot: %s/permanent.tsv\n' "$snapshot"
+  if cloud_copy "$snapshot"; then
+    printf 'iCloud Drive copy is available locally; Apple cloud upload is not verified.\n'
+  else
+    printf 'iCloud publication pending. Local snapshot retained; retry with laptopbuddy publish (or bootstrap).\n'
+    printf 'If macOS denies Terminal access, copy the local snapshot folder in Finder.\n'
+  fi
+}
+
+storage_status() {
+  require_init
+  local snapshot
+  printf 'Storage preference: iCloud Drive, with local-first recovery.\n'
+  printf 'Local snapshots: %s/exports\n' "$ROOT"
+  printf 'iCloud destination: %s\n' "$ICLOUD_DEST"
+  snapshot=$(latest_snapshot || true)
+  if [ -z "$snapshot" ]; then
+    printf 'No published local snapshot yet.\n'
+  elif [ -f "$ICLOUD_DEST/${snapshot##*/}/permanent.tsv" ] && cmp -s "$snapshot/permanent.tsv" "$ICLOUD_DEST/${snapshot##*/}/permanent.tsv"; then
+    printf 'Latest snapshot: iCloud Drive copy matches local data (upload not verified).\n'
+  else
+    printf 'Latest snapshot: local only or iCloud copy unavailable/conflicting.\n'
+  fi
 }
 
 export_snapshot() {
@@ -255,6 +413,8 @@ case "${1:-help}" in
   scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;
+  publish) [ "$#" = 1 ] || fail 'Usage: publish'; publish;;
+  storage) [ "$#" = 1 ] || fail 'Usage: storage'; storage_status;;
   export) shift; export_snapshot "$@";;
   import) shift; import_snapshot "$@";;
   version|--version) printf '%s\n' "$VERSION";;

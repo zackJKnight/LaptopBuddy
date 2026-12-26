@@ -2,8 +2,9 @@
 
 An offline-first, dependency-free starting point for a freshly installed Mac.
 The bootstrap can request Apple’s Command Line Developer Tools installer. It
-does **not** install third-party software, change shell profiles, access iCloud
-automatically, or copy arbitrary dotfiles. It records
+does **not** install third-party software, change shell profiles, or copy
+arbitrary dotfiles. It automatically publishes approved intent to iCloud Drive
+when accessible, keeping a local snapshot first. It records
 the difference between what is installed and what you intend to restore.
 
 ## Start
@@ -15,8 +16,7 @@ Copy it to `~/.local/bin/laptopbuddy`, make it executable, and run:
 ```sh
 mkdir -p ~/.local/bin
 chmod 700 ~/.local/bin/laptopbuddy
-~/.local/bin/laptopbuddy init
-~/.local/bin/laptopbuddy scan
+~/.local/bin/laptopbuddy bootstrap
 ~/.local/bin/laptopbuddy status
 ```
 
@@ -35,7 +35,8 @@ decisions are respected and must be resolved by the user before bootstrapping.
 ~/.local/bin/laptopbuddy bootstrap
 ```
 
-If the tools are usable, bootstrap refreshes the inventory and completes. If
+If the tools are usable, bootstrap refreshes the inventory, saves a local
+recovery snapshot, and attempts to publish it to iCloud Drive. If
 not, it requests Apple's installer using `xcode-select --install`, then pauses
 with exit code 75 while installation is pending. Complete Apple's installation
 and license dialog and rerun the same `bootstrap` command. It verifies the
@@ -83,33 +84,55 @@ is not proof it is uninstalled; the current scan is deliberately limited.
   inventory/observed.tsv   # latest observation; never promoted automatically
   inventory/system.txt     # platform and timestamp
   exports/                 # versioned export directories
+  storage/latest-snapshot  # local pointer to the last publication
   bootstrap/devtools.pending # only when an Apple install request is pending
 ```
 
 Do not put authentication tokens, SSH keys or passwords in the register.
-The inventory is local by default. To publish approved intent, run:
+The inventory is local by default. Bootstrap automatically creates the
+`LaptopBuddy` folder in the conventional existing iCloud Drive root if
+Terminal can access it. It never creates the iCloud Drive root itself, asks
+for broad disk access, or attempts to bypass macOS privacy controls. If the
+operating system asks for access, the user must approve it. If the conventional
+root is unavailable or the write fails, the local snapshot is kept.
+
+Permanent record changes (including demotion) automatically publish a
+new version. Evaluations and one-offs are not published. Repeated publication
+of unchanged approved intent reuses the same local version rather than
+creating duplicates.
 
 ```sh
-~/.local/bin/laptopbuddy export
+~/.local/bin/laptopbuddy storage   # See local and iCloud copy status
+~/.local/bin/laptopbuddy publish   # Retry the newest approved snapshot as needed
 ```
 
-Copy the printed snapshot directory from the local exports folder into an
-iCloud Drive folder named LaptopBuddy using Finder (copy, not move, to retain
-the local snapshot). This is also the fallback when Terminal has not been
-authorized for iCloud. If you explicitly authorize Terminal and have a
-downloaded destination, `export "/path/to/your/iCloud Drive/LaptopBuddy"`
-writes there instead; it does not verify completion of cloud sync.
+A cloud-side file with different content is never silently overwritten.
+An immediately verified iCloud Drive copy is not proof that Apple uploaded
+it; check Finder's cloud sync indication when cloud durability matters.
+Publication retries target the current approved snapshot; previous local
+snapshots are kept, not all retroactively uploaded.
 
-Each export has a unique name and excludes the evaluating, one-off, ignored
-and unclassified entries. Evaluation notes remain local in the live register.
-To import, copy the permanent.tsv file locally using Finder, review it, run
-`init` and then `import /path/to/permanent.tsv`. Import only succeeds on
-an empty register, reads data only and does not install anything. No merge
-or concurrent-writer coordination is implemented yet.
+If Terminal has not been granted iCloud access, copy the local recovery
+snapshot into iCloud Drive using Finder. No path needs to be entered for
+normal bootstrap and publishing. `export [DIRECTORY]` remains available
+for an explicit standalone export.
+
+When bootstrapping a fresh local register, if iCloud already contains recovery
+snapshots, interactive bootstrap presents numbered versions. Confirm the
+version to import, or explicitly choose a separate new baseline. It does not
+silently select or merge divergent configurations. Import reads data only
+and does not install anything beyond the implemented bootstrap prerequisite.
+When iCloud is unavailable, the existing explicit local-file import remains
+available for Finder-assisted recovery into an empty register.
+
+Do not put secrets in notes; previously approved snapshots are retained as
+history even if items are subsequently demoted. Personal data is never
+published to the public GitHub repository.
 
 ## Scope and future milestones
 
-- Read-only inspection, local intent recording, explicit export/import.
+- Read-only inspection, local intent recording, automatic local-first publication,
+  guided iCloud recovery, and explicit export/import.
 - Resumable Apple developer-tools prerequisite bootstrap.
 - Manager-specific inventory for installed Homebrew formulae/casks and active
   MacPorts ports, limited commands, top-level apps, and Apple developer tools.
@@ -122,9 +145,10 @@ or concurrent-writer coordination is implemented yet.
 - Intel Tahoe is the first runtime target; package managers are optional and
   subject to lifecycle/architecture checks.
 
-Run the mock-based tests with `bash macos/tests/smoke.sh` and
-`bash macos/tests/bootstrap.sh`. These test intent
+Run the mock-based tests with `bash macos/tests/smoke.sh`,
+`bash macos/tests/bootstrap.sh`, and `bash macos/tests/storage.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
-initialization idempotency, and installer request/resume/verification behavior.
-The initial inventory was smoke-tested on a real Intel Tahoe Mac; the new
-installer path still requires real macOS validation.
+initialization idempotency, installer request/resume/verification behavior,
+and storage creation, fallback, retry, deduplication and conflict protection.
+The inventory and developer-tools bootstrap were smoke-tested on a real
+Intel Tahoe Mac; the new iCloud path needs real macOS validation.
