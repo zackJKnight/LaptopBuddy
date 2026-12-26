@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.6.4
+VERSION=0.7.0
 UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
@@ -26,6 +26,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy bootstrap [--plan|--retry]
   laptopbuddy scan
   laptopbuddy review [--last-scan]
+  laptopbuddy develop
   laptopbuddy restore [--plan|--apply]
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
@@ -40,7 +41,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy version
 
 States: permanent, evaluating, one-off, ignored
-Providers: apple, command, brew-formula, brew-cask, macports, application, manual
+Providers: apple, command, brew-formula, brew-cask, macports, application, manual, official, fnm-node
 Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
 Scan detects installed tools; review guides classification; record is an explicit decision, never an installer.
 Bootstrap installs the command and a managed zsh alias, then offers permanent package restoration.
@@ -90,7 +91,7 @@ clean_field() {
 valid_id() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 valid_state() { case "$1" in permanent|evaluating|one-off|ignored) return 0;; *) return 1;; esac; }
 valid_provider() {
-  case "$1" in apple|command|brew-formula|brew-cask|macports|application|manual) return 0;; *) return 1;; esac
+  case "$1" in apple|command|brew-formula|brew-cask|macports|application|manual|official|fnm-node) return 0;; *) return 1;; esac
 }
 
 init() {
@@ -259,6 +260,7 @@ scan() {
       lines=$("$port_path" -q installed) || fail 'MacPorts inventory failed; previous scan preserved.'
       printf '%s\n' "$lines" | awk '/\(active\)/ {print "macports\t" $1}'
     fi
+    profile_observations
     for dir in /Applications "$HOME/Applications"; do
       for app in "$dir"/*.app; do
         [ -d "$app" ] || continue
@@ -400,6 +402,8 @@ observed_has() {
 restorable_name() {
   local provider=$1 name=$2 lower
   case "$provider" in
+    official) case "$name" in macports|homebrew|powershell|vscode) :;; *) return 1;; esac;;
+    fnm-node) case "$name" in 22|24|26) :;; *) return 1;; esac;;
     brew-formula|brew-cask) [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]*$ ]];;
     macports)
       [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
@@ -432,12 +436,12 @@ restore_from_inventory() {
       continue
     fi
     case "$provider" in
-      brew-formula|brew-cask|macports)
+      official|fnm-node|brew-formula|brew-cask|macports)
         if ! restorable_name "$provider" "$package"; then
           printf 'Manual: %s (%s:%s) — package name needs explicit review.\n' "$id" "$provider" "$package"
           manual=$((manual+1))
-        elif { [ "$provider" = macports ] && [ -z "$port_path" ]; } ||
-             { [ "$provider" != macports ] && [ -z "$brew_path" ]; }; then
+        elif { [ "$provider" = macports ] && [ -z "$port_path" ] && ! approved_package official macports; } ||
+             { { [ "$provider" = brew-formula ] || [ "$provider" = brew-cask ]; } && [ -z "$brew_path" ] && ! approved_package official homebrew; }; then
           printf 'Blocked: %s (%s:%s) — its approved package manager is unavailable.\n' "$id" "$provider" "$package"
           blocked=$((blocked+1))
         else
@@ -458,7 +462,7 @@ restore_from_inventory() {
       *) printf 'Manual: %s (%s:%s) — install from its official source or assign an approved package provider.\n' "$id" "$provider" "$package"
          manual=$((manual+1));;
     esac
-  done 3< <(awk -F '\t' 'NR>1 && $2=="permanent" {printf "%s\t%s\t%s\t%s\n",$1,$3,$4,$5}' "$REGISTER")
+  done 3< <(awk -F '\t' 'NR>1 && $2=="permanent" {priority=2; if($3=="official" && ($4=="macports" || $4=="homebrew")) priority=0; else if($3=="fnm-node") priority=3; else if($4=="fnm") priority=1; printf "%d\t%s\t%s\t%s\t%s\n",priority,$1,$3,$4,$5}' "$REGISTER" | LC_ALL=C sort -s -n -k1,1 | cut -f2-)
   printf 'Present: %s | Ready to install: %s | Blocked: %s | Manual: %s\n' "$present" "$count" "$blocked" "$manual"
 
   if [ "$count" -eq 0 ]; then
@@ -490,14 +494,22 @@ restore_from_inventory() {
     fi
     printf '\nRestoring %s (%s:%s)...\n' "$id" "$provider" "$package"
     result=0
+    brew_path=$(manager_path brew || true)
+    port_path=$(manager_path port || true)
     case "$provider" in
+      official) install_official "$package" || result=$?;;
+      fnm-node) install_node "$package" || result=$?;;
       brew-formula)
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --formula "$package" || result=$?;;
+        if [ -z "$brew_path" ]; then result=1
+        else HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --formula "$package" || result=$?; fi;;
       brew-cask)
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --cask "$package" || result=$?;;
+        if [ -z "$brew_path" ]; then result=1
+        else HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 "$brew_path" install --cask "$package" || result=$?; fi;;
       macports)
         # An exact single port must exist in the installed manager's index.
-        if [ "$("$port_path" -q info --index --line --name "$package" 2>/dev/null || true)" != "$package" ]; then
+        if [ -z "$port_path" ]; then
+          result=1
+        elif [ "$("$port_path" -q info --index --line --name "$package" 2>/dev/null || true)" != "$package" ]; then
           printf 'MacPorts could not resolve the exact approved name: %s.\n' "$package"
           result=1
         elif [ -t 0 ]; then
@@ -1018,7 +1030,7 @@ import_snapshot() {
     fi
   fi
   [ "$(head -n 1 "$tmp")" = "$HEADER" ] || fail 'Unsupported snapshot header.'
-  awk -F '\t' 'NR==1 {next} NF!=5 || $1!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2!="permanent" || $3!~/^(apple|command|brew-formula|brew-cask|macports|application|manual)$/ || $4=="" || /\r/ || seen[$1]++ || bindings[$3 SUBSEP $4]++ {bad=1} END {exit bad}' "$tmp" || fail 'Invalid snapshot records.'
+  awk -F '\t' 'NR==1 {next} NF!=5 || $1!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2!="permanent" || $3!~/^(apple|command|brew-formula|brew-cask|macports|application|manual|official|fnm-node)$/ || $4=="" || /\r/ || seen[$1]++ || bindings[$3 SUBSEP $4]++ {bad=1} END {exit bad}' "$tmp" || fail 'Invalid snapshot records.'
   if [ -f "$staged/zsh.zsh" ]; then
     [ ! -e "$APPROVED" ] && [ ! -L "$APPROVED" ] || fail 'Approved zsh configuration already exists; no overwrite.'
     /bin/zsh -n "$staged/zsh.zsh" || fail 'Restored shell configuration has a syntax error.'
@@ -1037,11 +1049,275 @@ import_snapshot() {
 
 }
 
+# Profile providers are fixed, not user-supplied URLs or executable text.
+approved_package() {
+  PROVIDER="$1" PACKAGE="$2" awk -F '\t' 'NR>1 && $2=="permanent" && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"
+}
+tool_path() {
+  local name=$1 manager path managers
+  # Resolve the explicitly approved manager first. Do not silently configure
+  # Node through a different, experimental fnm installation.
+  if approved_package macports "$name"; then managers=port
+  elif approved_package brew-formula "$name"; then managers=brew
+  else managers='port brew'; fi
+  for manager in $managers; do
+    path=$(manager_path "$manager" || true)
+    if [ -n "$path" ] && [ -x "${path%/*}/$name" ]; then
+      printf '%s\n' "${path%/*}/$name"; return
+    fi
+  done
+  if [ "$managers" = port ] || [ "$managers" = brew ]; then return 1; fi
+  for path in "/usr/local/bin/$name" "$HOME/.local/bin/$name"; do
+    if [ -x "$path" ]; then printf '%s\n' "$path"; return; fi
+  done
+  type -P "$name"
+}
+vscode_app() {
+  local app
+  for app in "/Applications/Visual Studio Code.app" "$HOME/Applications/Visual Studio Code.app"; do
+    if [ -x "$app/Contents/Resources/app/bin/code" ]; then printf '%s\n' "$app"; return; fi
+  done
+  return 1
+}
+official_present() {
+  case "$1" in
+    macports) manager_path port >/dev/null;;
+    homebrew) manager_path brew >/dev/null;;
+    powershell) [ -x /usr/local/bin/pwsh ] && /usr/local/bin/pwsh -NoLogo -NoProfile -NonInteractive -Command 'exit 0' >/dev/null 2>&1;;
+    vscode) vscode_app >/dev/null;;
+    *) return 1;;
+  esac
+}
+node_present() {
+  local fnm version
+  fnm=$(tool_path fnm) || return 1
+  version=$("$fnm" exec --using=default node --version 2>/dev/null) || return 1
+  case "$version" in "v$1."*) return 0;; *) return 1;; esac
+}
+profile_observations() {
+  local provider package
+  while IFS=$'\t' read -r provider package; do
+    case "$provider" in
+      official) if official_present "$package"; then printf 'official\t%s\n' "$package"; fi;;
+      fnm-node) if restorable_name "$provider" "$package" && node_present "$package"; then printf 'fnm-node\t%s\n' "$package"; fi;;
+    esac
+  done < <(awk -F '\t' 'NR>1 && ($3=="official" || $3=="fnm-node") {print $3 "\t" $4}' "$REGISTER")
+}
+run_admin() {
+  if [ -t 0 ]; then sudo "$@"; else sudo -n "$@"; fi
+}
+download_vendor() {
+  /usr/bin/curl --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 900 -fLSs "$1" -o "$2"
+}
+# Pin signed package installers to reviewed vendor releases. Installer URLs
+# and expected publisher identities are generic code, not personal state.
+install_official() (
+  local package=$1 tmp mount='' arch os release url name team sha='' actual sig app target staged
+  [ "$(uname -s)" = Darwin ] || fail 'Vendor installation requires macOS.'
+  arch=$(uname -m)
+  case "$arch" in x86_64) arch=x64;; arm64) :;; *) fail 'Unsupported Mac architecture.';; esac
+  if official_present "$package"; then return 0; fi
+  case "$package" in
+    macports)
+      os=$(sw_vers -productVersion); os=${os%%.*}
+      case "$os" in
+        26) release=26-Tahoe; sha=588f14ccd3c6199559a070a80e6cddd6871721a08cc434775bf54378fd667910;;
+        27) release=27-GoldenGate; sha=e81cc182808a7c94f72a2121c7c7cabc9f135b88b9a88d477635f0912826da7e;;
+        15) release=15-Sequoia; sha=87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63;;
+        14) release=14-Sonoma; sha=6e6e8a96f051035b34bf5e4c48f889370056f6139f05029dbc20bedfd1b65c4a;;
+        *) fail 'No reviewed MacPorts installer for this macOS version.';;
+      esac
+      name="MacPorts-2.12.7-$release.pkg"
+      url="https://github.com/macports/macports-base/releases/download/v2.12.7/$name"
+      team=QTA3A3B7F3;;
+    powershell)
+      name="powershell-7.6.8-osx-$arch.pkg"
+      url="https://github.com/PowerShell/PowerShell/releases/download/v7.6.8/$name"
+      team=UBF8T346G9
+      case "$arch" in
+        x64) sha=5fe50da19a57039fd19aab0109ecf3a0eb4c6a8f9e7e2355a81b6e6c9b05e83d;;
+        arm64) sha=b939d0e954d219571bb670517ad1d1ea06127aff9e9a36343c687ffc00407eab;;
+      esac;;
+    vscode)
+      name=vscode-download
+      case "$arch" in x64) release=darwin;; arm64) release=darwin-arm64;; esac
+      url="https://update.code.visualstudio.com/latest/$release/stable";;
+    homebrew)
+      [ "$arch" != x64 ] || fail 'New Intel Homebrew installs are not offered; use MacPorts.'
+      name=brew-install.sh
+      url=https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh;;
+    *) fail 'No reviewed official installer for this item.';;
+  esac
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/laptopbuddy-vendor.XXXXXX") || fail 'Cannot stage vendor download.' 
+  trap 'if [ -n "$mount" ]; then /usr/bin/hdiutil detach "$mount" >/dev/null 2>&1 || :; fi; rm -rf "$tmp"' EXIT
+  printf 'Downloading %s from its official distribution channel...\n' "$package"
+  download_vendor "$url" "$tmp/$name" || fail 'Download failed; permanent intent retained.'
+  case "$package" in
+    macports|powershell)
+      if [ -n "$sha" ]; then
+        actual=$(/usr/bin/shasum -a 256 "$tmp/$name"); actual=${actual%% *}
+        [ "$actual" = "$sha" ] || fail 'Vendor checksum does not match.'
+      fi
+      sig=$(LC_ALL=C /usr/sbin/pkgutil --check-signature "$tmp/$name") || fail 'Installer signature verification failed.'
+      printf '%s\n' "$sig" | grep -Eq "Developer ID Installer:.*\\($team\\)" || fail 'Installer publisher does not match the expected identity.'
+      /usr/sbin/spctl --assess --type install "$tmp/$name" || fail 'macOS rejected the installer.'
+      run_admin /usr/sbin/installer -pkg "$tmp/$name" -target / || fail 'Installer failed or was cancelled.'
+      if [ "$package" = macports ]; then
+        local port
+        port=$(manager_path port) || fail 'MacPorts installer ran but port was not found.'
+        run_admin "$port" selfupdate || fail 'MacPorts installed but its package index could not update.'
+      fi;;
+    vscode)
+      mkdir "$tmp/extracted"
+      # Microsoft has distributed both disk images and zip archives.
+      if /usr/bin/hdiutil imageinfo "$tmp/$name" >/dev/null 2>&1; then
+        mkdir "$tmp/mount"
+        /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$tmp/mount" "$tmp/$name" >/dev/null || fail 'Cannot mount VS Code image.'
+        mount="$tmp/mount"
+        app="$mount/Visual Studio Code.app"
+      else
+        /usr/bin/ditto -x -k "$tmp/$name" "$tmp/extracted" || fail 'Cannot extract VS Code archive.'
+        app="$tmp/extracted/Visual Studio Code.app"
+      fi
+      [ -d "$app" ] && [ ! -L "$app" ] || fail 'VS Code bundle missing.'
+      /usr/bin/codesign --verify --deep --strict -R 'anchor apple generic and certificate leaf[subject.OU] = "UBF8T346G9" and identifier "com.microsoft.VSCode"' "$app" || fail 'VS Code signature or publisher mismatch.'
+      /usr/sbin/spctl --assess --type execute "$app" || fail 'macOS rejected VS Code.'
+      target="$HOME/Applications/Visual Studio Code.app"
+      outside_git_tree "$HOME/Applications" || fail 'Applications directory must not be a Git working tree.'
+      [ ! -e "$target" ] && [ ! -L "$target" ] || fail 'Existing VS Code bundle left unchanged.'
+      mkdir -p "$HOME/Applications"
+      staged=$(mktemp -d "$HOME/Applications/.laptopbuddy-vscode.XXXXXX")
+      if ! /usr/bin/ditto "$app" "$staged/Visual Studio Code.app"; then rm -rf "$staged"; fail 'VS Code copy failed.'; fi
+      if [ -e "$target" ] || [ -L "$target" ]; then rm -rf "$staged"; fail 'Existing VS Code bundle left unchanged.'; fi
+      mv "$staged/Visual Studio Code.app" "$target"
+      rmdir "$staged";;
+    homebrew)
+      [ -t 0 ] || fail 'New Homebrew installation requires interactive Terminal.'
+      /bin/bash -n "$tmp/$name" || fail 'Homebrew installer syntax check failed.'
+      /bin/bash "$tmp/$name" || fail 'Homebrew installation failed or was cancelled.';;
+  esac
+  official_present "$package" || fail 'Installer ran but the requested tool was not detected.'
+)
+install_node() {
+  local fnm major=$1 version
+  restorable_name fnm-node "$major" || fail 'Unsupported Node major.'
+  fnm=$(tool_path fnm) || { printf 'Install the approved fnm package first.\n' >&2; return 1; }
+  if node_present "$major"; then return; fi
+  version=$("$fnm" exec --using="$major" node --version 2>/dev/null || true)
+  case "$version" in "v$major."*) :;; *) "$fnm" install "$major" || return $?;; esac
+  "$fnm" default "$major" || return $?
+  node_present "$major"
+}
+
+# Approved profile shell lines are stored in the same iCloud-backed file as
+# other permanent zsh customizations. No changes to trial or unrelated lines.
+development_shell_block() {
+  cat <<'PROFILE'
+# >>> LaptopBuddy development environment >>>
+typeset -U path PATH
+[[ -d /usr/local/bin ]] && path=(/usr/local/bin "${path[@]}")
+PROFILE
+  if [ "$1" = macports ]; then
+    printf '%s\n' '[[ -d /opt/local/bin ]] && path=(/opt/local/bin /opt/local/sbin "${path[@]}")'
+  else
+    printf '%s\n' '[[ -d /opt/homebrew/bin ]] && path=(/opt/homebrew/bin "${path[@]}")'
+  fi
+  cat <<'PROFILE'
+for _lb_code_app in "/Applications/Visual Studio Code.app" "$HOME/Applications/Visual Studio Code.app"; do
+  if [[ -x "$_lb_code_app/Contents/Resources/app/bin/code" ]]; then
+    path=("$_lb_code_app/Contents/Resources/app/bin" "${path[@]}")
+    break
+  fi
+done
+unset _lb_code_app
+if (( $+commands[fnm] )); then
+  eval "$(fnm env --shell zsh --use-on-cd)"
+fi
+# <<< LaptopBuddy development environment <<<
+PROFILE
+}
+
+develop() {
+  require_init
+  [ "$#" = 0 ] || fail 'Usage: develop'
+  [ -t 0 ] || fail 'Use interactive Terminal for the development setup.'
+  local manager choice node provider package id tmp old block existing backup manager_default node_default
+  local rows=() ids=() providers=() packages=() i row_count=0
+  printf '\nDevelopment setup — permanent and restorable\n'
+  printf '1. MacPorts (recommended for Intel)\n2. Homebrew (existing Intel installation or Apple Silicon)\n'
+  manager_default=1
+  if approved_package official homebrew; then manager_default=2; fi
+  printf 'Package manager [%s]: ' "$manager_default"
+  IFS= read -r choice || return 1
+  choice=${choice:-$manager_default}
+  case "$choice" in
+    1) manager=macports; provider=macports;;
+    2) manager=homebrew; provider=brew-formula
+      if [ "$(uname -m)" = x86_64 ] && ! manager_path brew >/dev/null; then
+        fail 'New Intel Homebrew installs are not recommended or offered. Choose MacPorts instead.'
+      fi;;
+    *) fail 'Choose 1 or 2.';;
+  esac
+  node_default=$(awk -F '\t' 'NR>1 && $2=="permanent" && $3=="fnm-node" {print $4; exit}' "$REGISTER")
+  node_default=${node_default:-24}
+  printf 'Default Node.js LTS major (22, 24, 26) [%s]: ' "$node_default"
+  IFS= read -r node || return 1
+  node=${node:-$node_default}
+  restorable_name fnm-node "$node" || fail 'Choose a supported Node major.'
+  ids=(package-manager vscode powershell fnm node)
+  providers=(official official official "$provider" fnm-node)
+  packages=("$manager" vscode powershell fnm "$node")
+  # Preflight every record before writing anything. Preserve existing one-offs,
+  # evaluations and explicit provider choices; never silently migrate them.
+  for ((i=0;i<${#ids[@]};i++)); do
+    id=${ids[$i]}; provider=${providers[$i]}; package=${packages[$i]}
+    old=$(ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && ($1==ENVIRON["ID"] || ($3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"])) {print $2 "\t" $3 "\t" $4}' "$REGISTER")
+    if [ -n "$old" ]; then
+      [ "$old" = "$(printf 'permanent\t%s\t%s' "$provider" "$package")" ] || fail "Existing intent conflicts with $id; use record to change that decision explicitly."
+    else
+      rows[$row_count]=$(printf '%s\tpermanent\t%s\t%s\t' "$id" "$provider" "$package")
+      row_count=$((row_count+1))
+    fi
+    printf 'Keep: %s (%s:%s)\n' "$id" "$provider" "$package"
+  done
+  [ ! -e "$TRIAL" ] || fail 'Promote or discard the active shell trial before development setup.'
+  block=$(development_shell_block "$manager")
+  if [ -f "$APPROVED" ] && grep -Fq 'LaptopBuddy development environment' "$APPROVED"; then
+    existing=$(sed -n '/^# >>> LaptopBuddy development environment >>>$/,/^# <<< LaptopBuddy development environment <<<$/p' "$APPROVED")
+    [ "$existing" = "$block" ] || fail 'Existing development shell block was edited; leaving it unchanged.'
+    block=''
+  fi
+  printf 'Save these permanent choices to iCloud and offer installation now? [y/N] '
+  IFS= read -r choice || choice=n
+  case "$choice" in y|Y|yes|YES) :;; *) printf 'No changes made.\n'; return;; esac
+  shell_setup
+  if [ -n "$block" ]; then
+    tmp=$(mktemp "$ROOT/desired/.dev-shell.XXXXXX")
+    cp "$APPROVED" "$tmp"
+    printf '\n%s\n' "$block" >> "$tmp"
+    /bin/zsh -n "$tmp" || { rm -f "$tmp"; fail 'Proposed shell configuration is invalid.'; }
+    mkdir -p "$ROOT/local/backups"
+    backup=$(mktemp "$ROOT/local/backups/zsh.develop.XXXXXX")
+    cp -p "$APPROVED" "$backup"
+    mv "$tmp" "$APPROVED"
+  fi
+  if [ "$row_count" -gt 0 ]; then
+    tmp=$(mktemp "$ROOT/desired/.profile.XXXXXX")
+    cat "$REGISTER" > "$tmp"
+    printf '%s\n' "${rows[@]}" >> "$tmp"
+    mv "$tmp" "$REGISTER"
+  fi
+  publish
+  scan
+  restore_from_inventory offer
+}
+
 case "${1:-help}" in
   init) [ "$#" = 1 ] || fail 'Usage: init'; init;;
   bootstrap) shift; bootstrap "$@";;
   scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
   review) shift; review "$@";;
+  develop) shift; develop "$@";;
   restore) shift; restore "$@";;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;

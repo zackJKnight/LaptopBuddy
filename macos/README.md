@@ -79,6 +79,55 @@ and offers supported package installations only if you confirm in Terminal.
 
 See [Apple's official installation instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/).
 
+## Development environment
+
+```sh
+laptopbuddy develop
+```
+
+Choose MacPorts (default, especially on Intel) or Homebrew (existing Intel
+installation or Apple Silicon). Choose Node.js 22, 24, or 26 LTS; 24 is the
+initial default, and subsequent runs remember your saved choice. The command
+shows the five intended permanent records before asking permission to save
+them and separately offering installation:
+
+| Item | Installation method |
+|---|---|
+| Package manager | Official MacPorts package for macOS 14, 15, 26 or 27; or official Homebrew installer on Apple Silicon |
+| VS Code | Official architecture-specific Microsoft download, installed in your user Applications folder if absent |
+| PowerShell | Microsoft PowerShell 7.6 LTS signed installer |
+| fnm | Selected package manager |
+| Node.js | Selected LTS major via fnm, set as the fnm default |
+
+LaptopBuddy pins the reviewed MacPorts and PowerShell installer releases and
+verifies SHA-256, expected publisher and macOS assessment before invoking the
+installer. VS Code uses Microsoft's stable download and verifies its signed
+app. New Homebrew may be installed only on Apple Silicon using the official
+downloaded installer. The Intel Homebrew support sunset is documented in
+[Homebrew's support tiers](https://docs.brew.sh/Support-Tiers).
+MacPorts and PowerShell may need administrator approval; MacPorts may build
+packages from source. Official installers can modify system files or shell
+configuration according to their own behavior. No unsigned installer or
+Gatekeeper override is used.
+
+Sources: [MacPorts installation](https://www.macports.org/install.php),
+[MacPorts checksums](https://distfiles.macports.org/MacPorts/MacPorts-2.12.7.chk.txt),
+[PowerShell releases](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.8),
+[VS Code download endpoints](https://code.visualstudio.com/docs/supporting/faq),
+[fnm](https://github.com/Schniz/fnm), [Node.js release status](https://nodejs.org/en/about/previous-releases).
+
+The approved zsh file gains a small, backed-up block for the chosen manager,
+the VS Code CLI, and fnm initialization. Open a fresh Terminal tab after
+installation. Existing permanent choices are preserved; a conflicting
+classification or active shell trial must be resolved explicitly. The
+profile saves private permanent intent to the existing iCloud-backed
+snapshot before installation, so interrupted installs can be resumed with
+`laptopbuddy restore --apply`. A future bootstrap recovers that profile and
+offers the missing approved installs in dependency order. The Node major is
+restored, not a frozen patch release. VS Code extensions, settings,
+PowerShell profiles and modules, and arbitrary dotfiles are separate future
+work; this version does not collect them automatically.
+
 ## Record decisions
 
 Start with the guided review instead of memorizing provider or package IDs:
@@ -112,7 +161,7 @@ The states are `permanent`, `evaluating`, `one-off`, and `ignored`.
 Records are local and can be edited through the command. The register is
 never automatically overwritten by a package manager inventory. A provider
 can be `apple`, `command`, `brew-formula`, `brew-cask`, `macports`,
-`application`, or `manual`. An application package is the top-level
+`application`, `manual`, `official`, or `fnm-node`. An application package is the top-level
 .app filename without .app; a command package is the executable name.
 
 Run `scan` again after changes and `status` to review. Unclassified
@@ -181,17 +230,20 @@ fresh inventory verifies successful installation.
 | Apple command-line-tools | Resumable bootstrap prerequisite |
 | Homebrew formula or cask | Install a concrete named package if Homebrew exists |
 | MacPorts port | Install an exact indexed port if MacPorts exists; administrator authorization may be required |
+| Official | Approved MacPorts, Homebrew (Apple Silicon for new installs), PowerShell, or VS Code installer |
+| fnm-node | Approved LTS major, installed and set as fnm default |
 | Application, command, manual | Report missing item; use the official installer or explicitly assign an approved package provider |
 
-Package managers may install or change dependencies. LaptopBuddy does not
-install a package manager, add taps, switch providers, install arbitrary URLs,
+Package managers may install or change dependencies. LaptopBuddy installs a package manager only when explicitly approved by the
+development profile or recorded as permanent using the official provider. It
+does not add taps, switch providers, install arbitrary URLs,
 upgrade all packages, or uninstall anything. Homebrew restoration is an
 existing-provider option, not an Intel installation recommendation: its
 [official support tiers](https://docs.brew.sh/Support-Tiers) describe the
 planned removal of Intel support. MacPorts is optional; its package availability
 varies by architecture, and source builds are possible.
 
-Restore tracks approved package names, not exact versions or variants;
+Restore tracks approved package names and selected Node major, not exact package versions or variants;
 application installers and settings beyond the managed zsh configuration
 remain separate. For example, if an application's original provider was
 recorded only as `application`, LaptopBuddy does not guess its installer.
