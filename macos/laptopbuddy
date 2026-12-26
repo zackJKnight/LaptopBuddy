@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.6.1
+VERSION=0.6.2
 UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
@@ -541,6 +541,13 @@ status() {
 
 # Only the managed startup block is owned by LaptopBuddy. The active file is
 # local, not a live symlink to cloud storage. No changes to .zshenv or .zprofile.
+shell_alias() {
+  # Resolve HOME in the interactive shell, safely including spaces.
+  cat <<'ALIAS'
+alias laptopbuddy='"$HOME/.local/bin/laptopbuddy"'
+ALIAS
+}
+
 shell_block() {
   cat <<'BLOCK'
 # >>> LaptopBuddy managed zsh >>>
@@ -553,10 +560,7 @@ elif [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh" ]]; then
 fi
 BLOCK
   if [ "${1:-current}" != legacy ]; then
-    # Resolve HOME in the interactive shell, safely including spaces.
-    cat <<'ALIAS'
-alias laptopbuddy='"$HOME/.local/bin/laptopbuddy"'
-ALIAS
+    shell_alias
   fi
   printf '%s\n' '# <<< LaptopBuddy managed zsh <<<'
 }
@@ -617,11 +621,11 @@ shell_setup() {
   trap 'rm -f "$tmp"' EXIT
   if [ -f "$rc" ]; then cp -p "$rc" "$tmp"; fi
   if [ "$migration" = 1 ]; then
-    # Replace only the exact older block; leave all surrounding content intact.
-    awk -v block="$block" '
-      $0=="# >>> LaptopBuddy managed zsh >>>" {print block; inside=1; next}
-      $0=="# <<< LaptopBuddy managed zsh <<<" {inside=0; next}
-      !inside {print}
+    # The old block was already matched byte-for-byte. Insert only its new
+    # alias line; don't pass a multiline -v value to macOS/BSD awk.
+    awk -v alias_line="$(shell_alias)" '
+      $0=="# <<< LaptopBuddy managed zsh <<<" {print alias_line}
+      {print}
     ' "$rc" > "$tmp"
   else
     printf '\n%s\n' "$block" >> "$tmp"

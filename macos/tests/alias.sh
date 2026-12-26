@@ -7,6 +7,23 @@ trap 'rm -rf "$T"' EXIT
 export HOME="$T/test home" LAPTOPBUDDY_HOME="$T/state" LAPTOPBUDDY_ICLOUD_ROOT="$T/cloud"
 mkdir -p "$HOME" "$T/cloud"
 export EXPECTED_VERSION=$("$SCRIPT" version)
+# Simulate BSD awk's rejection of literal newlines in -v assignments.
+# This catches regressions even on Linux's more permissive awk.
+export REAL_AWK=$(command -v awk)
+mkdir -p "$T/bin"
+cat > "$T/bin/awk" <<'AWK'
+#!/bin/bash
+previous=
+for arg in "$@"; do
+  if [ "$previous" = -v ]; then
+    case "$arg" in *$'\n'*) echo 'BSD awk rejects newline in variable assignment' >&2; exit 2;; esac
+  fi
+  previous=$arg
+done
+exec "$REAL_AWK" "$@"
+AWK
+chmod +x "$T/bin/awk"
+export PATH="$T/bin:$PATH"
 "$SCRIPT" init
 # An actual pre-alias managed block, with unrelated content on both sides.
 cat > "$HOME/.zshrc" <<'PROFILE'
