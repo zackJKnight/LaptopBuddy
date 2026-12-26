@@ -1,0 +1,175 @@
+#!/bin/bash
+# Native macOS bootstrap and intent register; compatible with Bash 3.2.
+set -euo pipefail
+umask 077
+
+ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
+REGISTER="$ROOT/desired/tools.tsv"
+OBSERVED="$ROOT/inventory/observed.tsv"
+HEADER=$'id\tstate\tprovider\tpackage\tnote'
+VERSION=0.1.0
+
+fail() { printf 'LaptopBuddy: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'HELP'
+LaptopBuddy — first-run environment inventory and intent management
+
+  laptopbuddy init
+  laptopbuddy scan
+  laptopbuddy status
+  laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
+  laptopbuddy export [DIRECTORY]
+  laptopbuddy import PERMANENT.tsv
+  laptopbuddy version
+
+States: permanent, evaluating, one-off, ignored
+Providers: apple, command, brew-formula, brew-cask, macports, application, manual
+Scan detects installed tools; record is an explicit decision, never an installer.
+Export preserves permanent tool records only. Import never installs software.
+HELP
+}
+require_init() { [ -f "$REGISTER" ] || fail 'Run laptopbuddy init first.'; }
+clean_field() {
+  case "$1" in *$'\t'*|*$'\n'*|*$'\r'*) fail 'Fields cannot contain tabs or newlines.';; esac
+}
+valid_id() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+valid_state() { case "$1" in permanent|evaluating|one-off|ignored) return 0;; *) return 1;; esac; }
+valid_provider() {
+  case "$1" in apple|command|brew-formula|brew-cask|macports|application|manual) return 0;; *) return 1;; esac
+}
+
+init() {
+  mkdir -p "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports"
+  if [ ! -e "$REGISTER" ]; then
+    (set -C; printf '%s\n' "$HEADER" > "$REGISTER") || fail 'Could not initialize register.'
+  fi
+  printf 'Local state: %s\nNo packages installed; no shell profiles changed.\n' "$ROOT"
+}
+
+scan() {
+  require_init
+  local tmp details tool item lines app dir provider package
+  tmp=$(mktemp "$ROOT/inventory/.observed.XXXXXX")
+  details=$(mktemp "$ROOT/inventory/.system.XXXXXX")
+  trap 'rm -f "$tmp" "$details"' EXIT
+  {
+    printf 'Captured (UTC): '; date -u '+%Y-%m-%dT%H:%M:%SZ'
+    if command -v sw_vers >/dev/null 2>&1; then sw_vers; fi
+    printf 'Architecture: '; uname -m
+    printf 'Shell: %s\n' "${SHELL:-unknown}"
+  } > "$details"
+  {
+    if command -v xcode-select >/dev/null 2>&1 && xcode-select -p >/dev/null 2>&1; then
+      printf 'apple\tcommand-line-tools\n'
+    fi
+    for tool in brew port pwsh fnm mise node chezmoi; do
+      if command -v "$tool" >/dev/null 2>&1; then
+        printf 'command\t%s\n' "$tool"
+      fi
+    done
+    # Include any explicitly registered commands; Apple's Git shim is not a usable
+    # Git installation before developer tools are configured.
+    while IFS= read -r tool; do
+      [ -n "$tool" ] || continue
+      if [ "$tool" = git ] && [ "$(command -v git || true)" = /usr/bin/git ]; then
+        command -v xcode-select >/dev/null 2>&1 && xcode-select -p >/dev/null 2>&1 || continue
+      fi
+      command -v "$tool" >/dev/null 2>&1 && printf 'command\t%s\n' "$tool" || :
+    done < <(awk -F '\t' 'NR>1 && $3=="command" {print $4}' "$REGISTER")
+    if command -v brew >/dev/null 2>&1; then
+      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 brew list --formula) || fail 'Homebrew formula inventory failed; previous scan preserved.'
+      while IFS= read -r item; do [ -z "$item" ] || printf 'brew-formula\t%s\n' "$item"; done <<< "$lines"
+      lines=$(HOMEBREW_NO_AUTO_UPDATE=1 brew list --cask) || fail 'Homebrew cask inventory failed; previous scan preserved.'
+      while IFS= read -r item; do [ -z "$item" ] || printf 'brew-cask\t%s\n' "$item"; done <<< "$lines"
+    fi
+    if command -v port >/dev/null 2>&1; then
+      lines=$(port -q installed) || fail 'MacPorts inventory failed; previous scan preserved.'
+      printf '%s\n' "$lines" | awk '/\(active\)/ {print "macports\t" $1}'
+    fi
+    for dir in /Applications "$HOME/Applications"; do
+      for app in "$dir"/*.app; do
+        [ -d "$app" ] || continue
+        item=${app##*/}; item=${item%.app}
+        case "$item" in *$'\t'*|*$'\n'*|*$'\r'*) continue;; esac
+        printf 'application\t%s\n' "$item"
+      done
+    done
+  } | LC_ALL=C sort -u > "$tmp"
+  mv "$tmp" "$OBSERVED"
+  mv "$details" "$ROOT/inventory/system.txt"
+  trap - EXIT
+  printf 'Inventory saved locally to %s\n' "$ROOT/inventory"
+}
+
+record() {
+  require_init
+  [ "$#" -ge 4 ] && [ "$#" -le 5 ] || fail 'Usage: record ID STATE PROVIDER PACKAGE [NOTE]'
+  local id=$1 state=$2 provider=$3 package=$4 note=${5:-} tmp
+  valid_id "$id" || fail 'Invalid ID; use letters, digits, dots, hyphens or underscores.'
+  valid_state "$state" || fail 'Invalid state.'
+  valid_provider "$provider" || fail 'Invalid provider.'
+  [ -n "$package" ] || fail 'Package is required.'
+  clean_field "$package"; clean_field "$note"
+  # Do not let two logical IDs claim the same observed item.
+  if ID="$id" PROVIDER="$provider" PACKAGE="$package" awk -F '\t' 'NR>1 && $1!=ENVIRON["ID"] && $3==ENVIRON["PROVIDER"] && $4==ENVIRON["PACKAGE"] {found=1} END {exit !found}' "$REGISTER"; then
+    fail 'Another ID already owns this provider/package.'
+  fi
+  tmp=$(mktemp "$ROOT/desired/.tools.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  awk -F '\t' -v id="$id" 'NR==1 || $1!=id' "$REGISTER" > "$tmp"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$state" "$provider" "$package" "$note" >> "$tmp"
+  mv "$tmp" "$REGISTER"
+  trap - EXIT
+  printf '%s recorded as %s. No software changed.\n' "$id" "$state"
+}
+
+status() {
+  require_init
+  printf '\n=== Recorded intent ===\n'
+  awk -F '\t' 'NR>1 {printf "%-12s %-20s %s:%s  %s\n",$2,$1,$3,$4,$5; count++} END {if(!count) print "(none yet)"}' "$REGISTER"
+  printf '\n=== Last observed inventory ===\n'
+  if [ ! -f "$OBSERVED" ]; then printf 'Run laptopbuddy scan.\n'; return; fi
+  cat "$ROOT/inventory/system.txt"
+  awk -F '\t' 'FILENAME==ARGV[1] {if(FNR>1) {key=$3 SUBSEP $4; state[key]=$2} next} {key=$1 SUBSEP $2; printf "%-12s %s:%s\n", (key in state ? state[key] : "unclassified"), $1,$2; seen[key]=1; count++} END {if(!count) print "(no detected items)"; print "\n=== Permanent records not observed ==="; for(key in state) if(state[key]=="permanent" && !(key in seen)) {split(key,a,SUBSEP); print a[1] ":" a[2]; missing++} if(!missing) print "(none)"}' "$REGISTER" "$OBSERVED"
+  printf '\nInventory is a limited snapshot; unclassified does not mean unwanted.\n'
+}
+
+export_snapshot() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: export [DIRECTORY]'
+  local dest="${1:-$ROOT/exports}" snapshot
+  [ -d "$dest" ] || fail 'Destination directory must already exist. Use local export and Finder if iCloud is inaccessible.'
+  snapshot=$(mktemp -d "$dest/LaptopBuddy-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX") || fail 'Cannot write destination. Try a local export and copy it in Finder.'
+  awk -F '\t' 'NR==1 || $2=="permanent"' "$REGISTER" > "$snapshot/permanent.tsv"
+  printf 'Permanent-only snapshot: %s/permanent.tsv\n' "$snapshot"
+  printf 'Confirm its upload in Finder if the destination is iCloud.\n'
+}
+
+import_snapshot() {
+  require_init
+  [ "$#" -eq 1 ] || fail 'Usage: import PERMANENT.tsv'
+  local file="$1" tmp
+  [ -f "$file" ] || fail 'Snapshot not readable.'
+  [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || fail 'Register is not empty; no automatic merge or overwrite.'
+  # Read and validate a data file, never execute its contents.
+  tmp=$(mktemp "$ROOT/desired/.import.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cp "$file" "$tmp" || fail 'Cannot copy snapshot.'
+  [ "$(head -n 1 "$tmp")" = "$HEADER" ] || fail 'Unsupported snapshot header.'
+  awk -F '\t' 'NR==1 {next} NF!=5 || $1!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2!="permanent" || $3!~/^(apple|command|brew-formula|brew-cask|macports|application|manual)$/ || $4=="" || /\r/ || seen[$1]++ || bindings[$3 SUBSEP $4]++ {bad=1} END {exit bad}' "$tmp" || fail 'Invalid snapshot records.'
+  mv "$tmp" "$REGISTER"
+  trap - EXIT
+  printf 'Imported approved intent. No software installed.\n'
+}
+
+case "${1:-help}" in
+  init) [ "$#" = 1 ] || fail 'Usage: init'; init;;
+  scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
+  status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
+  record) shift; record "$@";;
+  export) shift; export_snapshot "$@";;
+  import) shift; import_snapshot "$@";;
+  version|--version) printf '%s\n' "$VERSION";;
+  help|-h|--help) usage;;
+  *) usage >&2; fail "Unknown command: $1";;
+esac
