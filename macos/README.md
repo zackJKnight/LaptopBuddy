@@ -29,10 +29,12 @@ Open a new Terminal tab, then use `laptopbuddy`. For a one-time repair after
 upgrading from an older version, run:
 
 ```sh
-~/.local/bin/laptopbuddy shell setup && exec /bin/zsh -l
+~/.local/bin/laptopbuddy setup && exec /bin/zsh -l
 ```
 
-Bootstrap applies the same repair automatically. No manual profile edits are
+The shorter `setup` command is equivalent to `shell setup`: it repairs the
+command alias and startup hook without installing packages. Bootstrap applies
+the same repair automatically. No manual profile edits are
 needed. The command runs in a child process and cannot modify an already-open
 parent shell; the shell restart loads the new alias.
 

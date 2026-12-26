@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.6.3
+VERSION=0.6.4
 UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
@@ -29,6 +29,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy restore [--plan|--apply]
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
+  laptopbuddy setup
   laptopbuddy shell [setup|status|try|promote|discard]
   laptopbuddy publish
   laptopbuddy storage
@@ -1044,6 +1045,7 @@ case "${1:-help}" in
   restore) shift; restore "$@";;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;
+  setup) [ "$#" = 1 ] || fail 'Usage: setup'; shell_setup;;
   shell) shift; shell_command "$@";;
   publish) [ "$#" = 1 ] || fail 'Usage: publish'; publish;;
   storage) [ "$#" = 1 ] || fail 'Usage: storage'; storage_status;;

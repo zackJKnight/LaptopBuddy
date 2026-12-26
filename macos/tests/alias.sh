@@ -33,7 +33,7 @@ fi
 PROFILE
 printf 'export AFTER=preserved' >> "$HOME/.zshrc"
 cp "$HOME/.zshrc" "$T/original"
-"$SCRIPT" shell setup
+"$SCRIPT" setup
 cmp "$SCRIPT" "$HOME/.local/bin/laptopbuddy"
 [ -x "$HOME/.local/bin/laptopbuddy" ]
 cmp "$T/original" "$(find "$LAPTOPBUDDY_HOME/local/backups" -name 'zshrc.*')"
@@ -54,11 +54,21 @@ cmp "$T/original" "$T/without-alias"
 /bin/zsh -lic '[[ $BEFORE = preserved && $AFTER = preserved ]] && alias laptopbuddy >/dev/null && path=(/usr/bin /bin) && [[ "$(laptopbuddy version)" = "$EXPECTED_VERSION" ]]'
 cp "$HOME/.zshrc" "$T/profile"
 "$HOME/.local/bin/laptopbuddy" shell setup
+# Test the simple command through a real login shell, even if "shell"
+# is a global zsh alias that would interfere with the old spelling.
+/bin/zsh -lic 'alias -g shell=""; laptopbuddy setup'
+if "$SCRIPT" setup unexpected; then
+  echo "setup accepted unexpected arguments" >&2
+  exit 1
+fi
 cmp "$T/profile" "$HOME/.zshrc"
 [ "$(find "$LAPTOPBUDDY_HOME/local/backups" -name 'zshrc.*' | wc -l)" -eq 1 ]
 # Modified managed blocks are not overwritten.
 "$REAL_AWK" '/^# <<< LaptopBuddy managed zsh <<</ {print "# user edit"} {print}' "$HOME/.zshrc" > "$T/modified"
 cp "$T/modified" "$HOME/.zshrc"
-! "$SCRIPT" shell setup
+if "$SCRIPT" setup; then
+  echo "setup accepted a modified managed block" >&2
+  exit 1
+fi
 cmp "$T/modified" "$HOME/.zshrc"
 echo 'Alias migration and login-shell smoke checks passed.'
