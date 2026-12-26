@@ -328,3 +328,15 @@ ASALocalRun/
 
 # MFractors (Xamarin productivity tool) working folder 
 .mfractor/
+
+# LaptopBuddy private runtime data — never commit these files or snapshots
+.laptopbuddy/
+LaptopBuddy-v*/
+LaptopBuddy-20*/
+permanent.tsv
+tools.tsv
+observed.tsv
+zsh.zsh
+zsh.trial.zsh
+latest-snapshot
+devtools.pending

@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.4.0
+VERSION=0.4.1
 APPROVED="$ROOT/desired/zsh.zsh"
 TRIAL="$ROOT/local/zsh.trial.zsh"
 ICLOUD_ROOT="${LAPTOPBUDDY_ICLOUD_ROOT:-$HOME/Library/Mobile Documents/com~apple~CloudDocs}"
@@ -37,10 +37,44 @@ Bootstrap records the required Apple developer tools and requests Apple's instal
 Scan detects installed tools; record is an explicit decision, never an installer.
 Bootstrap also installs a minimal managed zsh startup hook.
 Publish preserves permanent records and approved zsh configuration locally, then copies them to iCloud when available.
-Export creates an explicit standalone snapshot. Import never installs software.
+Export creates an explicit standalone snapshot outside Git repositories.
+GitHub is only a source for program code, never a data destination.
+Import never installs software.
 HELP
 }
-require_init() { [ -f "$REGISTER" ] || fail 'Run laptopbuddy init first.'; }
+# No Git invocation is needed: the marker exists even for worktrees/submodules,
+# and this check must work before Apple's Command Line Tools are installed.
+# Resolve existing ancestors physically so symlinks cannot redirect writes into
+# a working tree. Fail closed if the directory cannot be resolved.
+outside_git_tree() {
+  local dir=$1
+  [ ! -L "$dir" ] || return 1
+  while [ ! -d "$dir" ]; do
+    [ ! -e "$dir" ] && [ ! -L "$dir" ] || return 1
+    dir=$(dirname "$dir")
+  done
+  dir=$(cd -P -- "$dir" && pwd -P) || return 1
+  while :; do
+    if [ -e "$dir/.git" ] || [ -L "$dir/.git" ] ||
+       { [ -f "$dir/HEAD" ] && [ -d "$dir/objects" ] && [ -d "$dir/refs" ]; }; then
+      return 1
+    fi
+    [ "$dir" != / ] || break
+    dir=$(dirname "$dir")
+  done
+}
+
+private_state_guard() {
+  local dir file
+  for dir in "$ROOT" "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports" "$ROOT/storage" "$ROOT/local" "$ROOT/local/backups" "$ROOT/bootstrap"; do
+    outside_git_tree "$dir" || fail "Private storage must be a safe directory outside Git repositories: $dir"
+  done
+  for file in "$REGISTER" "$APPROVED" "$TRIAL" "$OBSERVED" "$ROOT/inventory/system.txt" "$LATEST" "$ROOT/bootstrap/devtools.pending"; do
+    [ ! -L "$file" ] || fail "Private state file is a symlink; refusing storage access: $file"
+  done
+}
+
+require_init() { private_state_guard; [ -f "$REGISTER" ] || fail 'Run laptopbuddy init first.'; }
 clean_field() {
   case "$1" in *$'\t'*|*$'\n'*|*$'\r'*) fail 'Fields cannot contain tabs or newlines.';; esac
 }
@@ -51,11 +85,12 @@ valid_provider() {
 }
 
 init() {
+  private_state_guard
   mkdir -p "$ROOT/desired" "$ROOT/inventory" "$ROOT/exports" "$ROOT/storage"
   if [ ! -e "$REGISTER" ]; then
     (set -C; printf '%s\n' "$HEADER" > "$REGISTER") || fail 'Could not initialize register.'
   fi
-  printf 'Local state: %s\nNo packages installed; no shell profiles changed.\n' "$ROOT"
+  printf 'Local state initialized: %s\n' "$ROOT"
 }
 
 # Check the selected developer directory AND its real Git executable; never
@@ -87,6 +122,7 @@ bootstrap() {
   local option=${1:-} pending="$ROOT/bootstrap/devtools.pending" existing
   case "$option" in ''|--plan|--retry) :;; *) fail 'Usage: bootstrap [--plan|--retry]';; esac
   command -v xcode-select >/dev/null 2>&1 || fail 'Apple xcode-select is unavailable.'
+  private_state_guard
   check_devtools_intent
   if [ "$option" = --plan ]; then
     printf 'Plan: initialize local state if needed, offer recovery if iCloud snapshots exist and the register is empty, then record Apple developer tools as permanent if not recorded.\n'
@@ -362,6 +398,7 @@ shell_command() {
 recover_before_bootstrap() {
   [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || return 0
   [ -d "$ICLOUD_DEST" ] && [ ! -L "$ICLOUD_DEST" ] || return 0
+  outside_git_tree "$ICLOUD_DEST" || fail 'iCloud recovery location is not outside a Git repository; use a private folder.'
   local file choice i count=0
   local candidates=()
   for file in "$ICLOUD_DEST"/LaptopBuddy-*/permanent.tsv; do
@@ -391,6 +428,10 @@ cloud_copy() {
   local source=$1 dest="$ICLOUD_DEST/${1##*/}" tmp
   if [ ! -d "$ICLOUD_ROOT" ]; then
     printf 'iCloud Drive root is not available to Terminal.\n' >&2
+    return 1
+  fi
+  if ! outside_git_tree "$ICLOUD_DEST" || ! outside_git_tree "$dest"; then
+    printf 'iCloud destination is not a safe directory outside Git repositories; local snapshot retained.\n' >&2
     return 1
   fi
   if [ -L "$ICLOUD_DEST" ]; then
@@ -536,6 +577,7 @@ export_snapshot() {
   [ "$#" -le 1 ] || fail 'Usage: export [DIRECTORY]'
   local dest="${1:-$ROOT/exports}" snapshot
   [ -d "$dest" ] || fail 'Destination directory must already exist. Use local export and Finder if iCloud is inaccessible.'
+  outside_git_tree "$dest" || fail 'Export destination must be a safe directory outside Git repositories.'
   snapshot=$(mktemp -d "$dest/LaptopBuddy-v2-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX") || fail 'Cannot write destination. Try a local export and copy it in Finder.'
   write_snapshot "$snapshot"
   printf 'Permanent-only snapshot: %s/permanent.tsv\n' "$snapshot"

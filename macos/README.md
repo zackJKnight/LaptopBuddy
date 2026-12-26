@@ -110,6 +110,21 @@ breaks startup, use a clean shell (`/bin/zsh -f`) and run
 `~/.local/bin/laptopbuddy shell discard`. Ordinary edits outside the managed
 block are preserved but not automatically captured.
 
+## Privacy boundary
+
+GitHub is a distribution channel for LaptopBuddy code, generic documentation,
+and synthetic test fixtures only. The program never commits, pushes, uploads
+inventory, or uploads shell configuration to GitHub.
+
+Private state lives outside Git working trees. LaptopBuddy rejects a Git-backed
+local state directory, manual export destination, or iCloud publication
+destination, including common symlink redirects and Git worktrees. The
+repository also ignores standard runtime filenames and snapshot directories.
+These are protections against accidental inclusion, not a guarantee against
+deliberately copying or force-adding private data. Never paste real inventory,
+private configuration, identifying paths, passwords, or tokens into issues,
+pull requests, test fixtures, or commits.
+
 ## Local state and iCloud
 
 ```text
@@ -167,8 +182,7 @@ When iCloud is unavailable, the existing explicit local-file import remains
 available for Finder-assisted recovery into an empty register.
 
 Do not put secrets in notes; previously approved snapshots are retained as
-history even if items are subsequently demoted. Personal data is never
-published to the public GitHub repository.
+history even if items are subsequently demoted. LaptopBuddy never publishes personal data to GitHub.
 
 ## Scope and future milestones
 
@@ -187,12 +201,12 @@ published to the public GitHub repository.
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, and `bash macos/tests/shell.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, and `bash macos/tests/privacy.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
 storage creation, fallback, retry, deduplication and conflict protection,
-and managed zsh behavior using real zsh in an isolated test home.
-The inventory and developer-tools bootstrap were smoke-tested on a real
-Intel Tahoe Mac, including successful local iCloud Drive publication. The
-managed zsh feature is tested in an isolated Linux environment; real macOS
-validation is still needed.
+managed zsh behavior using real zsh in an isolated test home, and rejection of
+Git-backed storage and export destinations.
+The inventory, developer-tools bootstrap, local iCloud Drive publication,
+and managed zsh startup hook have been smoke-tested on macOS. Automated
+privacy guard tests have run in an isolated environment.
