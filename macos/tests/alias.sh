@@ -7,24 +7,17 @@ trap 'rm -rf "$T"' EXIT
 export HOME="$T/test home" LAPTOPBUDDY_HOME="$T/state" LAPTOPBUDDY_ICLOUD_ROOT="$T/cloud"
 mkdir -p "$HOME" "$T/cloud"
 export EXPECTED_VERSION=$("$SCRIPT" version)
-# Simulate BSD awk's rejection of literal newlines in -v assignments.
-# This catches regressions even on Linux's more permissive awk.
+"$SCRIPT" init
+# The migration must not invoke awk at all.
 export REAL_AWK=$(command -v awk)
 mkdir -p "$T/bin"
 cat > "$T/bin/awk" <<'AWK'
 #!/bin/bash
-previous=
-for arg in "$@"; do
-  if [ "$previous" = -v ]; then
-    case "$arg" in *$'\n'*) echo 'BSD awk rejects newline in variable assignment' >&2; exit 2;; esac
-  fi
-  previous=$arg
-done
-exec "$REAL_AWK" "$@"
+echo 'Unexpected awk invocation in alias migration' >&2
+exit 2
 AWK
 chmod +x "$T/bin/awk"
 export PATH="$T/bin:$PATH"
-"$SCRIPT" init
 # An actual pre-alias managed block, with unrelated content on both sides.
 cat > "$HOME/.zshrc" <<'PROFILE'
 export BEFORE=preserved
@@ -37,8 +30,8 @@ elif [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh" ]]; then
   source "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh"
 fi
 # <<< LaptopBuddy managed zsh <<<
-export AFTER=preserved
 PROFILE
+printf 'export AFTER=preserved' >> "$HOME/.zshrc"
 cp "$HOME/.zshrc" "$T/original"
 "$SCRIPT" shell setup
 cmp "$SCRIPT" "$HOME/.local/bin/laptopbuddy"
@@ -47,7 +40,15 @@ cmp "$T/original" "$(find "$LAPTOPBUDDY_HOME/local/backups" -name 'zshrc.*')"
 [ "$(grep -c '^alias laptopbuddy=' "$HOME/.zshrc")" = 1 ]
 [ "$(grep -Fc '# >>> LaptopBuddy managed zsh >>>' "$HOME/.zshrc")" = 1 ]
 # The only new profile line is the alias; existing content is intact.
-grep -v '^alias laptopbuddy=' "$HOME/.zshrc" > "$T/without-alias"
+while :; do
+  terminated=1
+  IFS= read -r line || terminated=0
+  [ "$terminated" = 1 ] || [ -n "$line" ] || break
+  case "$line" in 'alias laptopbuddy='*) :;; *)
+    if [ "$terminated" = 1 ]; then printf '%s\n' "$line"; else printf '%s' "$line"; fi;;
+  esac
+  [ "$terminated" = 1 ] || break
+done < "$HOME/.zshrc" > "$T/without-alias"
 cmp "$T/original" "$T/without-alias"
 # Verify real interactive/login zsh can run the alias even after PATH is reset.
 /bin/zsh -lic '[[ $BEFORE = preserved && $AFTER = preserved ]] && alias laptopbuddy >/dev/null && path=(/usr/bin /bin) && [[ "$(laptopbuddy version)" = "$EXPECTED_VERSION" ]]'
@@ -56,7 +57,7 @@ cp "$HOME/.zshrc" "$T/profile"
 cmp "$T/profile" "$HOME/.zshrc"
 [ "$(find "$LAPTOPBUDDY_HOME/local/backups" -name 'zshrc.*' | wc -l)" -eq 1 ]
 # Modified managed blocks are not overwritten.
-awk '/^# <<< LaptopBuddy managed zsh <<</ {print "# user edit"} {print}' "$HOME/.zshrc" > "$T/modified"
+"$REAL_AWK" '/^# <<< LaptopBuddy managed zsh <<</ {print "# user edit"} {print}' "$HOME/.zshrc" > "$T/modified"
 cp "$T/modified" "$HOME/.zshrc"
 ! "$SCRIPT" shell setup
 cmp "$T/modified" "$HOME/.zshrc"

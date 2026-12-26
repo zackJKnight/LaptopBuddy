@@ -44,7 +44,8 @@ laptopbuddy update
 
 This explicit command downloads only the program from the project's preview
 branch while phase 1 is under review, checks its shell syntax, and atomically
-replaces the installed executable. It does not run the downloaded script,
+replaces the installed executable. It requests an uncached copy and reports
+the actual downloaded version. It does not run the downloaded script,
 change private state, or automatically install anything. Use
 `~/.local/bin/laptopbuddy update` in a Terminal session that has not yet loaded
 the PATH hook.

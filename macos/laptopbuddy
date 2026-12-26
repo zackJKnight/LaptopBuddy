@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.6.2
+VERSION=0.6.3
 UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
@@ -364,23 +364,26 @@ review() {
 # Fetch only the program itself, validate and replace atomically. Never run
 # downloaded code as part of update and never transmit local state.
 update_self() {
-  local target="$HOME/.local/bin/laptopbuddy" dir="$HOME/.local/bin" tmp source
+  local target="$HOME/.local/bin/laptopbuddy" dir="$HOME/.local/bin" tmp source downloaded
   [ -f "$target" ] && [ ! -L "$target" ] || fail 'Expected LaptopBuddy at ~/.local/bin/laptopbuddy.'
   outside_git_tree "$dir" || fail 'Install directory must be outside Git repositories.'
-  source="https://raw.githubusercontent.com/zackJKnight/LaptopBuddy/refs/heads/$UPDATE_REF/macos/laptopbuddy"
+  # Mutable raw branch URLs can be cached. Explicit user-requested updates
+  # bypass that cache where possible and report the actual fetched version.
+  source="https://raw.githubusercontent.com/zackJKnight/LaptopBuddy/refs/heads/$UPDATE_REF/macos/laptopbuddy?fresh=$(date +%s)-$RANDOM"
   tmp=$(mktemp "$dir/.laptopbuddy-update.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
-  curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -fsSL "$source" -o "$tmp" || fail 'Update download failed; existing command unchanged.'
+  curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -H 'Cache-Control: no-cache' -fsSL "$source" -o "$tmp" || fail 'Update download failed; existing command unchanged.'
   [ "$(head -n 1 "$tmp")" = '#!/bin/bash' ] &&
     grep -Eq '^VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$tmp" &&
     /bin/bash -n "$tmp" || fail 'Downloaded script failed validation; existing command unchanged.'
+  downloaded=$(sed -n 's/^VERSION=//p' "$tmp")
   if cmp -s "$target" "$tmp"; then
-    printf 'LaptopBuddy is already up to date.\n'
+    printf 'Downloaded version %s matches the installed executable.\n' "$downloaded"
   else
     chmod 700 "$tmp"
     [ ! -L "$target" ] || fail 'Install target changed during update.'
     mv "$tmp" "$target"
-    printf 'LaptopBuddy updated. Run laptopbuddy version or bootstrap as needed.\n'
+    printf 'LaptopBuddy updated to %s. Run bootstrap as needed.\n' "$downloaded"
   fi
   rm -f "$tmp"
   trap - EXIT
@@ -588,6 +591,24 @@ install_local_command() {
   printf 'LaptopBuddy command installed: %s\n' "$target"
 }
 
+insert_shell_alias() {
+  local line terminated
+  while :; do
+    terminated=1
+    IFS= read -r line || terminated=0
+    [ "$terminated" = 1 ] || [ -n "$line" ] || break
+    if [ "$line" = '# <<< LaptopBuddy managed zsh <<<' ]; then
+      shell_alias
+    fi
+    if [ "$terminated" = 1 ]; then
+      printf '%s\n' "$line"
+    else
+      printf '%s' "$line"
+      break
+    fi
+  done
+}
+
 shell_setup() {
   require_init
   local rc="$HOME/.zshrc" block tmp existing backup zd migration=0
@@ -621,12 +642,9 @@ shell_setup() {
   trap 'rm -f "$tmp"' EXIT
   if [ -f "$rc" ]; then cp -p "$rc" "$tmp"; fi
   if [ "$migration" = 1 ]; then
-    # The old block was already matched byte-for-byte. Insert only its new
-    # alias line; don't pass a multiline -v value to macOS/BSD awk.
-    awk -v alias_line="$(shell_alias)" '
-      $0=="# <<< LaptopBuddy managed zsh <<<" {print alias_line}
-      {print}
-    ' "$rc" > "$tmp"
+    # The older block was matched exactly; insert only the new alias line
+    # using Bash builtins, avoiding platform-specific awk/sed differences.
+    insert_shell_alias < "$rc" > "$tmp"
   else
     printf '\n%s\n' "$block" >> "$tmp"
   fi
