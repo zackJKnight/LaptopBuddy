@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.4.2
+VERSION=0.4.3
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
 APPROVED="$ROOT/desired/zsh.zsh"
@@ -490,6 +490,80 @@ cloud_copy() {
   printf 'iCloud Drive copy verified locally: %s\n' "$dest"
 }
 
+# Apple's supported Foundation resource values distinguish the presence of a
+# local iCloud Drive copy from an upload. Only report success when EVERY file
+# reports uploaded, not uploading, and no known conflict or sync problem.
+# Swift ships with the verified Apple development tools; do not invoke an
+# installer, download a dependency, or infer success from missing metadata.
+icloud_upload_report() {
+  local label=$1 folder=$2 swift stage result file
+  shift 2
+  local paths=()
+  for file in "$@"; do
+    [ -f "$folder/$file" ] && [ ! -L "$folder/$file" ] || {
+      printf '%s: Apple upload status unknown (file unavailable).\n' "$label"
+      return 0
+    }
+    paths+=( "$folder/$file" )
+  done
+  if ! developer_tools_ready || ! command -v xcrun >/dev/null 2>&1 ||
+     ! swift=$(xcrun --find swift 2>/dev/null) || [ ! -x "$swift" ]; then
+    printf '%s: Apple upload status unknown (native metadata reader unavailable).\n' "$label"
+    return 0
+  fi
+  stage=$(mktemp -d "$ROOT/storage/.icloud-status.XXXXXX")
+  cat > "$stage/check.swift" <<'SWIFT'
+import Foundation
+
+let keys: Set<URLResourceKey> = [
+    .isUbiquitousItemKey,
+    .ubiquitousItemIsUploadedKey,
+    .ubiquitousItemIsUploadingKey,
+    .ubiquitousItemUploadingErrorKey,
+    .ubiquitousItemHasUnresolvedConflictsKey,
+    .ubiquitousItemIsExcludedFromSyncKey
+]
+var unknown = false
+var pending = false
+var problem = false
+let paths = Array(CommandLine.arguments.dropFirst())
+if paths.isEmpty { unknown = true }
+for path in paths {
+    do {
+        let values = try URL(fileURLWithPath: path).resourceValues(forKeys: keys)
+        if values.ubiquitousItemUploadingError != nil ||
+           values.ubiquitousItemHasUnresolvedConflicts == true ||
+           values.ubiquitousItemIsExcludedFromSync == true {
+            problem = true
+        } else if values.isUbiquitousItem != true {
+            unknown = true
+        } else if values.ubiquitousItemIsUploaded == false ||
+                  values.ubiquitousItemIsUploading == true {
+            pending = true
+        } else if values.ubiquitousItemIsUploaded != true ||
+                  values.ubiquitousItemIsUploading != false {
+            unknown = true
+        }
+    } catch {
+        unknown = true
+    }
+}
+if problem { print("problem") }
+else if pending { print("pending") }
+else if unknown { print("unknown") }
+else { print("uploaded") }
+SWIFT
+  printf 'Checking Apple upload status for %s...\n' "$label"
+  result=$("$swift" "$stage/check.swift" "${paths[@]}" 2>/dev/null) || result=unknown
+  rm -rf "$stage"
+  case "$result" in
+    uploaded) printf '%s: Apple reports all files uploaded.\n' "$label";;
+    pending) printf '%s: Apple reports upload pending or in progress.\n' "$label";;
+    problem) printf '%s: Apple reports an upload error, sync exclusion or conflict.\n' "$label";;
+    *) printf '%s: Apple upload status unknown; check iCloud Drive in Finder or at iCloud.com.\n' "$label";;
+  esac
+}
+
 # One-time migration of the old public Windows configuration. Keep these
 # source files inert: the historic PowerShell profile contains a Git publisher.
 # Do not invoke PowerShell, clone repositories, or execute the archived text.
@@ -554,7 +628,8 @@ archive_windows() {
   legacy_valid "$LEGACY_ARCHIVE" || fail 'Local Windows legacy archive is incomplete or altered; no overwrite.'
   printf 'Legacy Windows configuration archived as text: %s\n' "$LEGACY_ARCHIVE"
   publish_legacy || return 75
-  printf 'No archived code executed. Confirm the archive has uploaded in Finder before removing the public originals.\n'
+  icloud_upload_report 'Windows legacy archive' "$cloud" legacy-profile.ps1.txt repositories.txt manifest.sha256
+  printf 'No archived code executed. Confirm the archive is safely in iCloud before removing the public originals.\n'
 }
 
 snapshot_manifest() {
@@ -639,7 +714,8 @@ publish() {
 
 storage_status() {
   require_init
-  local snapshot
+  local snapshot cloud
+  local files=()
   printf 'Private durable storage: iCloud Drive; local working state and recovery cache.\n'
   printf 'Local snapshots: %s/exports\n' "$ROOT"
   printf 'iCloud destination: %s\n' "$ICLOUD_DEST"
@@ -647,13 +723,19 @@ storage_status() {
   if [ -z "$snapshot" ]; then
     printf 'No published local snapshot yet.\n'
   elif snapshot_matches "$snapshot" "$ICLOUD_DEST/${snapshot##*/}"; then
-    printf 'Latest snapshot: iCloud Drive copy matches local data (upload not verified).\n'
+    printf 'Latest snapshot: iCloud Drive copy matches local data (upload not verified by local comparison).\n'
+    cloud="$ICLOUD_DEST/${snapshot##*/}"
+    files=(permanent.tsv)
+    [ ! -f "$snapshot/zsh.zsh" ] || files+=(zsh.zsh)
+    [ ! -f "$snapshot/manifest.sha256" ] || files+=(manifest.sha256)
+    icloud_upload_report 'Latest approved snapshot' "$cloud" "${files[@]}"
   else
     printf 'Latest snapshot: local only or iCloud copy unavailable/conflicting.\n'
   fi
   if [ -e "$LEGACY_ARCHIVE" ]; then
     if legacy_matches "$LEGACY_ARCHIVE" "$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}"; then
-      printf 'Windows legacy archive: iCloud copy matches local archive (upload not verified).\n'
+      printf 'Windows legacy archive: iCloud copy matches local archive (upload not verified by local comparison).\n'
+      icloud_upload_report 'Windows legacy archive' "$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}" legacy-profile.ps1.txt repositories.txt manifest.sha256
     else
       printf 'Windows legacy archive: local only or iCloud copy unavailable/conflicting.\n'
     fi

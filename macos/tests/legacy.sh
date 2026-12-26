@@ -40,7 +40,8 @@ cmp "$archive/repositories.txt" "$cloud/repositories.txt"
 cmp "$archive/legacy-profile.ps1.txt" "$cloud/legacy-profile.ps1.txt"
 "$SCRIPT" archive-windows
 [ "$(wc -l < "$MOCK_DOWNLOADS")" = 2 ]
-"$SCRIPT" storage | grep -q 'iCloud copy matches local archive'
+output=$("$SCRIPT" storage)
+grep -q 'iCloud copy matches local archive' <<< "$output"
 # Restore an archive from iCloud without GitHub access or a new download.
 LAPTOPBUDDY_HOME="$T/fresh" "$SCRIPT" init
 LAPTOPBUDDY_HOME="$T/fresh" "$SCRIPT" archive-windows

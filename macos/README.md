@@ -168,7 +168,16 @@ creating duplicates.
 
 A cloud-side file with different content is never silently overwritten.
 An immediately verified iCloud Drive copy is not proof that Apple uploaded
-it; check Finder's cloud sync indication when cloud durability matters.
+it. `laptopbuddy storage` first compares the local and iCloud Drive files,
+then queries Apple's Foundation URL resource values using Swift from the
+already-installed developer tools. It reports all files uploaded only when
+the system reports each item present in iCloud and no upload in progress or
+known sync issue. Unavailable or ambiguous metadata is reported as unknown.
+The check is read-only, does not need a third-party dependency, and never
+removes data. Verify independently at iCloud.com or on a second device
+before irreversible cleanup of the original source.
+
+See [Apple's upload resource value documentation](https://developer.apple.com/documentation/foundation/urlresourcevalues/ubiquitousitemisuploaded).
 Publication retries target the current approved snapshot; previous local
 snapshots are kept, not all retroactively uploaded.
 
@@ -209,7 +218,8 @@ download and retries a pending local archive on normal publication. The
 archive retains the old configuration as found in GitHub, not unpublished
 edits on another machine.
 
-After the iCloud copy has uploaded, the old tracked configuration may be
+The archive command also queries Apple's upload metadata. After the iCloud
+copy has uploaded and the archive is independently recoverable, the old tracked configuration may be
 removed from the public repository. Historical Git commits are a separate
 cleanup task; removing files in a new commit does not erase prior copies.
 Never use the legacy GitHub publishing function or restore archived Windows
@@ -232,13 +242,14 @@ code as an executable profile without reviewing it.
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, and `bash macos/tests/legacy.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, and `bash macos/tests/icloud-status.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
 storage creation, fallback, retry, deduplication and conflict protection,
 managed zsh behavior using real zsh in an isolated test home, and rejection of
 Git-backed storage and export destinations, and migration of synthetic legacy
-configuration without execution or overwriting a conflicting archive.
+configuration without execution or overwriting a conflicting archive, and
+conservative upload-status reporting using a mocked native metadata reader.
 The inventory, developer-tools bootstrap, local iCloud Drive publication,
 and managed zsh startup hook have been smoke-tested on macOS. Automated
 privacy guard tests have run in an isolated environment.

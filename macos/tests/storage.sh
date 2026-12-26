@@ -19,7 +19,8 @@ dest="$LAPTOPBUDDY_ICLOUD_ROOT/LaptopBuddy/${snapshot##*/}"
 cmp "$snapshot/permanent.tsv" "$dest/permanent.tsv"
 "$SCRIPT" publish
 [ "$(find "$LAPTOPBUDDY_HOME/exports" -name permanent.tsv | wc -l)" -eq 1 ]
-"$SCRIPT" storage | grep -q 'matches local data'
+output=$("$SCRIPT" storage)
+grep -q 'matches local data' <<< "$output"
 ! grep -q '^jq' "$dest/permanent.tsv"
 # Promote automatically publishes; demote automatically excludes it in a new revision.
 "$SCRIPT" record jq permanent command jq 'Keep'
