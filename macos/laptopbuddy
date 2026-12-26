@@ -7,7 +7,9 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.3.0
+VERSION=0.4.0
+APPROVED="$ROOT/desired/zsh.zsh"
+TRIAL="$ROOT/local/zsh.trial.zsh"
 ICLOUD_ROOT="${LAPTOPBUDDY_ICLOUD_ROOT:-$HOME/Library/Mobile Documents/com~apple~CloudDocs}"
 ICLOUD_DEST="$ICLOUD_ROOT/LaptopBuddy"
 LATEST="$ROOT/storage/latest-snapshot"
@@ -22,6 +24,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy scan
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
+  laptopbuddy shell [status|try|promote|discard]
   laptopbuddy publish
   laptopbuddy storage
   laptopbuddy export [DIRECTORY]
@@ -32,7 +35,8 @@ States: permanent, evaluating, one-off, ignored
 Providers: apple, command, brew-formula, brew-cask, macports, application, manual
 Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
 Scan detects installed tools; record is an explicit decision, never an installer.
-Publish preserves permanent records locally, then copies them to iCloud when available.
+Bootstrap also installs a minimal managed zsh startup hook.
+Publish preserves permanent records and approved zsh configuration locally, then copies them to iCloud when available.
 Export creates an explicit standalone snapshot. Import never installs software.
 HELP
 }
@@ -93,7 +97,7 @@ bootstrap() {
     else
       printf 'Developer tools missing: request Apple installer and pause for required confirmation.\n'
     fi
-    printf 'After developer tools verification, save approved intent locally and publish to iCloud if accessible.\n'
+    printf 'After developer tools verification, prepare a managed zsh startup hook, save approved intent locally and publish to iCloud if accessible.\n'
     printf 'No changes made.\n'
     return
   fi
@@ -108,6 +112,7 @@ bootstrap() {
   if developer_tools_ready; then
     rm -f "$pending"
     printf 'Developer tools verified: selected Git executable runs successfully.\n'
+    shell_setup
     scan
     publish
     printf 'Bootstrap complete for implemented prerequisites. No other packages installed.\n'
@@ -126,6 +131,7 @@ bootstrap() {
   if ! xcode-select --install; then
     if developer_tools_ready; then
       rm -f "$pending"
+      shell_setup
       scan
       publish
       printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
@@ -136,6 +142,7 @@ bootstrap() {
   date -u '+%Y-%m-%dT%H:%M:%SZ' > "$pending"
   if developer_tools_ready; then
     rm -f "$pending"
+    shell_setup
     scan
     publish
     printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
@@ -237,9 +244,121 @@ status() {
   printf '\nInventory is a limited snapshot; unclassified does not mean unwanted.\n'
 }
 
+# Only the managed startup block is owned by LaptopBuddy. The active file is
+# local, not a live symlink to cloud storage. No changes to .zshenv or .zprofile.
+shell_block() {
+  cat <<'BLOCK'
+# >>> LaptopBuddy managed zsh >>>
+typeset -U path PATH
+path=("$HOME/.local/bin" "${path[@]}")
+if [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/local/zsh.trial.zsh" ]]; then
+  source "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/local/zsh.trial.zsh"
+elif [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh" ]]; then
+  source "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh"
+fi
+# <<< LaptopBuddy managed zsh <<<
+BLOCK
+}
+
+shell_setup() {
+  require_init
+  local rc="$HOME/.zshrc" block tmp existing backup zd
+  [ -x /bin/zsh ] || fail 'Native zsh unavailable.'
+  # zsh can select another startup directory through .zshenv. Discover it
+  # using native noninteractive zsh rather than writing to the wrong location.
+  zd=$(/bin/zsh -c 'print -r -- "${ZDOTDIR:-$HOME}"') || fail 'Cannot determine zsh startup directory.'
+  [ "$zd" = "$HOME" ] || fail 'Custom ZDOTDIR detected; existing shell configuration left unchanged.'
+  [ ! -L "$rc" ] || fail '.zshrc is a symlink; existing shell configuration left unchanged.'
+  [ ! -e "$rc" ] || [ -f "$rc" ] || fail '.zshrc is not a regular file.'
+  [ ! -L "$APPROVED" ] && [ ! -L "$TRIAL" ] || fail 'Managed shell file is a symlink.'
+  if [ ! -e "$APPROVED" ]; then
+    printf '%s\n' '# LaptopBuddy approved zsh customizations.' '# Use laptopbuddy shell try to evaluate changes before making them permanent.' > "$APPROVED"
+  fi
+  /bin/zsh -n "$APPROVED" || fail 'Approved zsh configuration has a syntax error.'
+  block=$(shell_block)
+  if [ -f "$rc" ] && grep -Fq 'LaptopBuddy managed zsh' "$rc"; then
+    existing=$(sed -n '/^# >>> LaptopBuddy managed zsh >>>$/,/^# <<< LaptopBuddy managed zsh <<<$/p' "$rc")
+    [ "$existing" = "$block" ] && [ "$(grep -Fc 'LaptopBuddy managed zsh' "$rc")" -eq 2 ] || fail 'Managed zsh block modified; leaving .zshrc unchanged.'
+    printf 'LaptopBuddy zsh startup hook already installed.\n'
+    return
+  fi
+  tmp=$(mktemp "$HOME/.zshrc.laptopbuddy.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  if [ -f "$rc" ]; then
+    cp -p "$rc" "$tmp"
+  fi
+  printf '\n%s\n' "$block" >> "$tmp"
+  /bin/zsh -n "$tmp" || fail 'Existing or proposed .zshrc has a syntax error; no change made.'
+  if [ -f "$rc" ]; then
+    mkdir -p "$ROOT/local/backups"
+    backup=$(mktemp "$ROOT/local/backups/zshrc.XXXXXX")
+    cp -p "$rc" "$backup"
+    printf 'Original .zshrc backed up: %s\n' "$backup"
+  fi
+  mv "$tmp" "$rc"
+  trap - EXIT
+  printf 'LaptopBuddy zsh startup hook installed; available in new Terminal tabs.\n'
+}
+
+shell_command() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: shell [status|try|promote|discard]'
+  local action=${1:-status} tmp editor backup
+  [ -f "$APPROVED" ] && [ ! -L "$APPROVED" ] && [ ! -L "$TRIAL" ] || fail 'Run bootstrap to set up zsh first.'
+  case "$action" in
+    status)
+      printf 'Approved zsh: %s\n' "$APPROVED"
+      if [ -f "$TRIAL" ]; then
+        printf 'Active trial: %s (local only). Diff from approved:\n' "$TRIAL"
+        diff -u "$APPROVED" "$TRIAL" || [ "$?" = 1 ]
+      else printf 'No active trial.\n'; fi
+      ;;
+    try)
+      mkdir -p "$ROOT/local"
+      tmp=$(mktemp "$ROOT/local/.zsh-trial.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
+      if [ -f "$TRIAL" ]; then cp "$TRIAL" "$tmp"; else cp "$APPROVED" "$tmp"; fi
+      editor=${VISUAL:-${EDITOR:-nano}}
+      "$editor" "$tmp" || fail 'Editor did not complete; current configuration unchanged.'
+      if ! /bin/zsh -n "$tmp"; then
+        mkdir -p "$ROOT/local/backups"
+        backup=$(mktemp "$ROOT/local/backups/zsh.invalid.XXXXXX")
+        mv "$tmp" "$backup"
+        fail "Trial has a syntax error; current configuration unchanged. Edits saved at $backup."
+      fi
+      mv "$tmp" "$TRIAL"
+      trap - EXIT
+      printf 'Local trial saved. Open a new Terminal tab to evaluate it. Use shell promote or shell discard.\n'
+      ;;
+    promote)
+      [ -f "$TRIAL" ] || fail 'No active trial.'
+      /bin/zsh -n "$TRIAL" || fail 'Trial has a syntax error.'
+      mkdir -p "$ROOT/local/backups"
+      backup=$(mktemp "$ROOT/local/backups/zsh.approved.XXXXXX")
+      cp "$APPROVED" "$backup"
+      tmp=$(mktemp "$ROOT/desired/.zsh.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
+      cp "$TRIAL" "$tmp"
+      mv "$tmp" "$APPROVED"
+      rm "$TRIAL"
+      trap - EXIT
+      printf 'Trial promoted to approved zsh configuration.\n'
+      publish
+      ;;
+    discard)
+      [ -f "$TRIAL" ] || fail 'No active trial.'
+      mkdir -p "$ROOT/local/backups"
+      backup=$(mktemp "$ROOT/local/backups/zsh.trial.XXXXXX")
+      mv "$TRIAL" "$backup"
+      printf 'Trial discarded (backup: %s). New Terminal tabs use approved configuration.\n' "$backup"
+      ;;
+    *) fail 'Usage: shell [status|try|promote|discard]';;
+  esac
+}
+
 # Never create/publish an empty baseline over an existing recovery history
 # without a deliberate choice. In interactive bootstrap, select a known snapshot.
-# This imports data only; it does not yet restore other software or dotfiles.
+# Shell code requires explicit review and confirmation before restoration.
 recover_before_bootstrap() {
   [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || return 0
   [ -d "$ICLOUD_DEST" ] && [ ! -L "$ICLOUD_DEST" ] || return 0
@@ -294,35 +413,68 @@ cloud_copy() {
       return 1
     fi
   fi
-  if [ -L "$dest/permanent.tsv" ]; then
-    printf 'Cloud snapshot file is a symlink; refusing to write.\n' >&2
-    return 1
-  fi
-  if [ -e "$dest/permanent.tsv" ]; then
-    if cmp -s "$source/permanent.tsv" "$dest/permanent.tsv"; then
-      printf 'iCloud snapshot already present: %s\n' "$dest"
-      return 0
+  # Check existing files before changing anything. Never overwrite a conflict.
+  local name
+  for name in permanent.tsv zsh.zsh manifest.sha256; do
+    if [ -L "$dest/$name" ] || { [ -e "$dest/$name" ] && ! cmp -s "$source/$name" "$dest/$name"; }; then
+      printf 'Cloud snapshot conflict; existing cloud file left unchanged.\n' >&2
+      return 1
     fi
-    printf 'Cloud snapshot conflict; existing cloud file left unchanged.\n' >&2
-    return 1
-  fi
-  tmp=$(mktemp "$dest/.permanent.XXXXXX") || return 1
-  if ! cp "$source/permanent.tsv" "$tmp" || ! cmp -s "$source/permanent.tsv" "$tmp"; then
+  done
+  # Copy the data file last so interrupted uploads are not offered as complete.
+  for name in zsh.zsh manifest.sha256 permanent.tsv; do
+    [ -f "$source/$name" ] || continue
+    if [ -f "$dest/$name" ]; then continue; fi
+    tmp=$(mktemp "$dest/.copy.XXXXXX") || return 1
+    if ! cp "$source/$name" "$tmp" || ! cmp -s "$source/$name" "$tmp" || ! mv -n "$tmp" "$dest/$name"; then
+      rm -f "$tmp"
+      return 1
+    fi
     rm -f "$tmp"
-    printf 'Could not copy or verify the iCloud snapshot.\n' >&2
-    return 1
-  fi
-  # No overwrite even if another process creates the target during the copy.
-  if ! mv -n "$tmp" "$dest/permanent.tsv"; then
-    rm -f "$tmp"
-    return 1
-  fi
-  rm -f "$tmp"
-  if ! cmp -s "$source/permanent.tsv" "$dest/permanent.tsv"; then
-    printf 'Cloud snapshot could not be verified.\n' >&2
-    return 1
-  fi
+  done
+  snapshot_matches "$source" "$dest" || return 1
   printf 'iCloud Drive copy verified locally: %s\n' "$dest"
+}
+
+snapshot_manifest() {
+  (cd "$1" && shasum -a 256 permanent.tsv && {
+    if [ -f zsh.zsh ]; then shasum -a 256 zsh.zsh; fi
+  })
+}
+
+snapshot_valid() {
+  local dir=$1 name actual
+  [ ! -L "$dir" ] || return 1
+  for name in permanent.tsv zsh.zsh manifest.sha256; do
+    [ ! -L "$dir/$name" ] || return 1
+  done
+  [ -f "$dir/permanent.tsv" ] || return 1
+  if [[ "${dir##*/}" == LaptopBuddy-v2-* ]] || [ -e "$dir/manifest.sha256" ] || [ -e "$dir/zsh.zsh" ]; then
+    [ -f "$dir/manifest.sha256" ] || return 1
+    actual=$(snapshot_manifest "$dir") || return 1
+    [ -n "$actual" ] && [ "$actual" = "$(cat "$dir/manifest.sha256")" ] || return 1
+  fi
+}
+
+snapshot_matches() {
+  local a=$1 b=$2 name
+  snapshot_valid "$a" && snapshot_valid "$b" || return 1
+  for name in permanent.tsv zsh.zsh manifest.sha256; do
+    if [ -e "$a/$name" ] || [ -e "$b/$name" ]; then
+      cmp -s "$a/$name" "$b/$name" || return 1
+    fi
+  done
+}
+
+write_snapshot() {
+  local dir=$1
+  { printf '%s\n' "$HEADER"; awk -F '\t' 'NR>1 && $2=="permanent"' "$REGISTER" | LC_ALL=C sort; } > "$dir/permanent.tsv"
+  if [ -e "$APPROVED" ]; then
+    [ -f "$APPROVED" ] && [ ! -L "$APPROVED" ] || fail 'Approved zsh file is not a regular file.'
+    /bin/zsh -n "$APPROVED" || fail 'Approved zsh configuration has a syntax error; not published.'
+    cp "$APPROVED" "$dir/zsh.zsh"
+  fi
+  snapshot_manifest "$dir" > "$dir/manifest.sha256"
 }
 
 latest_snapshot() {
@@ -338,23 +490,23 @@ publish() {
   require_init
   mkdir -p "$ROOT/exports" "$ROOT/storage"
   local tmp snapshot marker
-  tmp=$(mktemp "$ROOT/exports/.permanent.XXXXXX")
-  trap 'rm -f "$tmp"' EXIT
-  # Sort approved records by logical ID, so a change in row order is not a new revision.
-  { printf '%s\n' "$HEADER"; awk -F '\t' 'NR>1 && $2=="permanent"' "$REGISTER" | LC_ALL=C sort; } > "$tmp"
+  tmp=$(mktemp -d "$ROOT/exports/.snapshot.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  write_snapshot "$tmp"
   snapshot=$(latest_snapshot || true)
-  if [ -n "$snapshot" ] && cmp -s "$snapshot/permanent.tsv" "$tmp"; then
-    rm -f "$tmp"
+  if [ -n "$snapshot" ] && snapshot_matches "$tmp" "$snapshot"; then
+    rm -rf "$tmp"
     printf 'Approved intent unchanged; reusing local snapshot.\n'
   else
-    snapshot=$(mktemp -d "$ROOT/exports/LaptopBuddy-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX")
-    mv "$tmp" "$snapshot/permanent.tsv"
+    snapshot="$ROOT/exports/LaptopBuddy-v2-$(date -u '+%Y%m%dT%H%M%SZ')-${tmp##*.}"
+    [ ! -e "$snapshot" ] || fail 'Snapshot name collision.'
+    mv "$tmp" "$snapshot"
     marker=$(mktemp "$ROOT/storage/.latest.XXXXXX")
     printf '%s\n' "${snapshot##*/}" > "$marker"
     mv "$marker" "$LATEST"
   fi
   trap - EXIT
-  printf 'Local recovery snapshot: %s/permanent.tsv\n' "$snapshot"
+  printf 'Local recovery snapshot: %s\n' "$snapshot"
   if cloud_copy "$snapshot"; then
     printf 'iCloud Drive copy is available locally; Apple cloud upload is not verified.\n'
   else
@@ -372,7 +524,7 @@ storage_status() {
   snapshot=$(latest_snapshot || true)
   if [ -z "$snapshot" ]; then
     printf 'No published local snapshot yet.\n'
-  elif [ -f "$ICLOUD_DEST/${snapshot##*/}/permanent.tsv" ] && cmp -s "$snapshot/permanent.tsv" "$ICLOUD_DEST/${snapshot##*/}/permanent.tsv"; then
+  elif snapshot_matches "$snapshot" "$ICLOUD_DEST/${snapshot##*/}"; then
     printf 'Latest snapshot: iCloud Drive copy matches local data (upload not verified).\n'
   else
     printf 'Latest snapshot: local only or iCloud copy unavailable/conflicting.\n'
@@ -384,8 +536,8 @@ export_snapshot() {
   [ "$#" -le 1 ] || fail 'Usage: export [DIRECTORY]'
   local dest="${1:-$ROOT/exports}" snapshot
   [ -d "$dest" ] || fail 'Destination directory must already exist. Use local export and Finder if iCloud is inaccessible.'
-  snapshot=$(mktemp -d "$dest/LaptopBuddy-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX") || fail 'Cannot write destination. Try a local export and copy it in Finder.'
-  awk -F '\t' 'NR==1 || $2=="permanent"' "$REGISTER" > "$snapshot/permanent.tsv"
+  snapshot=$(mktemp -d "$dest/LaptopBuddy-v2-$(date -u '+%Y%m%dT%H%M%SZ')-XXXXXX") || fail 'Cannot write destination. Try a local export and copy it in Finder.'
+  write_snapshot "$snapshot"
   printf 'Permanent-only snapshot: %s/permanent.tsv\n' "$snapshot"
   printf 'Confirm its upload in Finder if the destination is iCloud.\n'
 }
@@ -393,18 +545,42 @@ export_snapshot() {
 import_snapshot() {
   require_init
   [ "$#" -eq 1 ] || fail 'Usage: import PERMANENT.tsv'
-  local file="$1" tmp
+  local file="$1" tmp dir choice staged
   [ -f "$file" ] || fail 'Snapshot not readable.'
   [ "$(wc -l < "$REGISTER" | tr -d ' ')" = 1 ] || fail 'Register is not empty; no automatic merge or overwrite.'
-  # Read and validate a data file, never execute its contents.
-  tmp=$(mktemp "$ROOT/desired/.import.XXXXXX")
-  trap 'rm -f "$tmp"' EXIT
+  dir=$(dirname "$file")
+  # Review only the exact locally staged bytes. A cloud checksum detects
+  # incomplete sync, not authenticity. Arbitrary old TSV exports are data only.
+  staged=$(mktemp -d "$ROOT/desired/.import.XXXXXX")
+  trap 'rm -rf "$staged"' EXIT
+  tmp="$staged/permanent.tsv"
   cp "$file" "$tmp" || fail 'Cannot copy snapshot.'
+  if [ "${file##*/}" = permanent.tsv ]; then
+    snapshot_valid "$dir" || fail 'Incomplete or altered snapshot; no import performed.'
+    if [ -f "$dir/manifest.sha256" ]; then
+      cp "$dir/manifest.sha256" "$staged/manifest.sha256"
+      if [ -f "$dir/zsh.zsh" ]; then cp "$dir/zsh.zsh" "$staged/zsh.zsh"; fi
+      snapshot_valid "$staged" || fail 'Snapshot changed during recovery; retry.'
+    fi
+  fi
   [ "$(head -n 1 "$tmp")" = "$HEADER" ] || fail 'Unsupported snapshot header.'
   awk -F '\t' 'NR==1 {next} NF!=5 || $1!~/^[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2!="permanent" || $3!~/^(apple|command|brew-formula|brew-cask|macports|application|manual)$/ || $4=="" || /\r/ || seen[$1]++ || bindings[$3 SUBSEP $4]++ {bad=1} END {exit bad}' "$tmp" || fail 'Invalid snapshot records.'
+  if [ -f "$staged/zsh.zsh" ]; then
+    [ ! -e "$APPROVED" ] && [ ! -L "$APPROVED" ] || fail 'Approved zsh configuration already exists; no overwrite.'
+    /bin/zsh -n "$staged/zsh.zsh" || fail 'Restored shell configuration has a syntax error.'
+    [ -t 0 ] || fail 'Interactive Terminal review is required to restore shell code.'
+    printf 'Review the following shell code before it can run in new Terminal tabs:\n'
+    cat -v "$staged/zsh.zsh"
+    printf '\nRestore this approved zsh configuration? Type yes: '
+    IFS= read -r choice || fail 'No confirmation.'
+    [ "$choice" = yes ] || fail 'Shell restore declined.'
+    mv "$staged/zsh.zsh" "$APPROVED"
+  fi
   mv "$tmp" "$REGISTER"
+  rm -rf "$staged"
   trap - EXIT
   printf 'Imported approved intent. No software installed.\n'
+
 }
 
 case "${1:-help}" in
@@ -413,6 +589,7 @@ case "${1:-help}" in
   scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;
+  shell) shift; shell_command "$@";;
   publish) [ "$#" = 1 ] || fail 'Usage: publish'; publish;;
   storage) [ "$#" = 1 ] || fail 'Usage: storage'; storage_status;;
   export) shift; export_snapshot "$@";;

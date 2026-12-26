@@ -2,8 +2,8 @@
 
 An offline-first, dependency-free starting point for a freshly installed Mac.
 The bootstrap can request Apple’s Command Line Developer Tools installer. It
-does **not** install third-party software, change shell profiles, or copy
-arbitrary dotfiles. It automatically publishes approved intent to iCloud Drive
+does **not** install third-party software or copy arbitrary dotfiles. It
+adds a minimal managed startup hook to zsh, preserving existing profile content. It automatically publishes approved intent to iCloud Drive
 when accessible, keeping a local snapshot first. It records
 the difference between what is installed and what you intend to restore.
 
@@ -22,7 +22,8 @@ chmod 700 ~/.local/bin/laptopbuddy
 
 This requires only native macOS utilities and Bash; it does not require Xcode,
 Homebrew, MacPorts, PowerShell, or an iCloud permission grant. The script
-doesn't edit your PATH. Use the full path until you decide how to manage zsh.
+automatically adds ~/.local/bin to the PATH in new interactive zsh sessions
+when bootstrap completes. Open a new Terminal tab, then use `laptopbuddy`.
 
 ## Bootstrap prerequisite: Apple developer tools
 
@@ -35,7 +36,7 @@ decisions are respected and must be resolved by the user before bootstrapping.
 ~/.local/bin/laptopbuddy bootstrap
 ```
 
-If the tools are usable, bootstrap refreshes the inventory, saves a local
+If the tools are usable, bootstrap prepares the managed zsh hook, refreshes the inventory, saves a local
 recovery snapshot, and attempts to publish it to iCloud Drive. If
 not, it requests Apple's installer using `xcode-select --install`, then pauses
 with exit code 75 while installation is pending. Complete Apple's installation
@@ -45,8 +46,7 @@ the Apple Git shim on a fresh system. A full Xcode installation with a usable
 selected Git executable also satisfies this prerequisite.
 
 If you cancelled the dialog, rerun with `bootstrap --retry`. A pending request
-is not success. No sudo, installer-dialog bypass, or shell profile changes
-are performed. There are no other automatic installation steps yet.
+is not success. No sudo or installer-dialog bypass is performed. There are no other automatic installation steps yet.
 
 See [Apple's official installation instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/).
 
@@ -76,11 +76,48 @@ observations may include dependencies, duplicate observations of tools
 (e.g. command and formula), and apps you did not choose. An item not observed
 is not proof it is uninstalled; the current scan is deliberately limited.
 
+## Make zsh your own
+
+Bootstrap installs just one managed block in `~/.zshrc` and backs up any
+existing file first. Repeating bootstrap does not append duplicate blocks.
+It does not change your prompt, existing aliases, login shell, or other
+dotfiles. Symlinked profiles, custom ZDOTDIR, and modified managed blocks
+are refused rather than overwritten.
+
+In a new Terminal tab:
+
+```sh
+laptopbuddy shell status
+laptopbuddy shell try
+laptopbuddy shell promote
+# Or, to give up the experiment:
+laptopbuddy shell discard
+```
+
+`try` opens a local working copy of the approved zsh configuration in the
+editor selected by VISUAL, EDITOR, or nano (specify a single executable).
+For example, add an alias or a function. After saving, a syntax-valid trial
+becomes active in **new** Terminal tabs. Existing shells are not modified.
+`shell status` shows the difference between the trial and approved file.
+`promote` explicitly accepts the trial, backs up the previous approved
+configuration locally, and publishes the new version. `discard` archives
+the trial locally and reverts new shells to the approved configuration.
+
+Do not put passwords, API tokens, or other secrets in shell configuration:
+promotion copies the approved file to iCloud and retains historical versions.
+Syntax checks are not a guarantee of safe or working shell code. If a trial
+breaks startup, use a clean shell (`/bin/zsh -f`) and run
+`~/.local/bin/laptopbuddy shell discard`. Ordinary edits outside the managed
+block are preserved but not automatically captured.
+
 ## Local state and iCloud
 
 ```text
 ~/.laptopbuddy/
   desired/tools.tsv        # approved or classified intent, human-readable
+  desired/zsh.zsh          # approved zsh customizations
+  local/zsh.trial.zsh      # optional active experiment, not published
+  local/backups/           # original profile and configuration backups
   inventory/observed.tsv   # latest observation; never promoted automatically
   inventory/system.txt     # platform and timestamp
   exports/                 # versioned export directories
@@ -96,8 +133,8 @@ for broad disk access, or attempts to bypass macOS privacy controls. If the
 operating system asks for access, the user must approve it. If the conventional
 root is unavailable or the write fails, the local snapshot is kept.
 
-Permanent record changes (including demotion) automatically publish a
-new version. Evaluations and one-offs are not published. Repeated publication
+Permanent record changes (including demotion) and shell promotion automatically
+publish a new version. Evaluations and one-offs are not published. Repeated publication
 of unchanged approved intent reuses the same local version rather than
 creating duplicates.
 
@@ -120,8 +157,12 @@ for an explicit standalone export.
 When bootstrapping a fresh local register, if iCloud already contains recovery
 snapshots, interactive bootstrap presents numbered versions. Confirm the
 version to import, or explicitly choose a separate new baseline. It does not
-silently select or merge divergent configurations. Import reads data only
-and does not install anything beyond the implemented bootstrap prerequisite.
+silently select or merge divergent configurations. New v2 snapshots include
+checksums and approved zsh configuration; older TSV snapshots remain supported.
+Recovered shell code is displayed and requires explicit confirmation before
+being restored, since shell files are executable. Checksums detect incomplete
+or changed copies but do not authenticate their origin. Import does not install
+software; bootstrap installs only its implemented prerequisite.
 When iCloud is unavailable, the existing explicit local-file import remains
 available for Finder-assisted recovery into an empty register.
 
@@ -137,18 +178,21 @@ published to the public GitHub repository.
 - Manager-specific inventory for installed Homebrew formulae/casks and active
   MacPorts ports, limited commands, top-level apps, and Apple developer tools.
 - No complete app inventory, dependency graph or automatic migration mapping.
-- No automatic restore of software, dotfiles, application settings, or shell
-  customization yet. Those require separately reviewed changes and tests on a
-  real Mac.
+- Managed zsh customizations, local trials, promotion, discard, and reviewed
+  shell recovery. No automatic restore of other software, dotfiles, or
+  application settings yet.
 - No Git history for personal data yet; versioned snapshots are separate from
   the public repository. Never commit personal records or secrets here.
 - Intel Tahoe is the first runtime target; package managers are optional and
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, and `bash macos/tests/storage.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, and `bash macos/tests/shell.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
-and storage creation, fallback, retry, deduplication and conflict protection.
+storage creation, fallback, retry, deduplication and conflict protection,
+and managed zsh behavior using real zsh in an isolated test home.
 The inventory and developer-tools bootstrap were smoke-tested on a real
-Intel Tahoe Mac; the new iCloud path needs real macOS validation.
+Intel Tahoe Mac, including successful local iCloud Drive publication. The
+managed zsh feature is tested in an isolated Linux environment; real macOS
+validation is still needed.
