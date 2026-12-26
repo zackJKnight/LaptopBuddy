@@ -1,8 +1,9 @@
 # LaptopBuddy for macOS — phase 1
 
 An offline-first, dependency-free starting point for a freshly installed Mac.
-The first release deliberately does **not** install software, change shell
-profiles, access iCloud automatically, or copy arbitrary dotfiles. It records
+The bootstrap can request Apple’s Command Line Developer Tools installer. It
+does **not** install third-party software, change shell profiles, access iCloud
+automatically, or copy arbitrary dotfiles. It records
 the difference between what is installed and what you intend to restore.
 
 ## Start
@@ -23,6 +24,31 @@ This requires only native macOS utilities and Bash; it does not require Xcode,
 Homebrew, MacPorts, PowerShell, or an iCloud permission grant. The script
 doesn't edit your PATH. Use the full path until you decide how to manage zsh.
 
+## Bootstrap prerequisite: Apple developer tools
+
+The explicitly invoked bootstrap command records Apple developer tools as
+permanent when they have not already been classified. Existing non-permanent
+decisions are respected and must be resolved by the user before bootstrapping.
+
+```sh
+~/.local/bin/laptopbuddy bootstrap --plan
+~/.local/bin/laptopbuddy bootstrap
+```
+
+If the tools are usable, bootstrap refreshes the inventory and completes. If
+not, it requests Apple's installer using `xcode-select --install`, then pauses
+with exit code 75 while installation is pending. Complete Apple's installation
+and license dialog and rerun the same `bootstrap` command. It verifies the
+selected developer directory and its real Git executable instead of invoking
+the Apple Git shim on a fresh system. A full Xcode installation with a usable
+selected Git executable also satisfies this prerequisite.
+
+If you cancelled the dialog, rerun with `bootstrap --retry`. A pending request
+is not success. No sudo, installer-dialog bypass, or shell profile changes
+are performed. There are no other automatic installation steps yet.
+
+See [Apple's official installation instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/).
+
 ## Record decisions
 
 A logical ID identifies your intent; provider and package identify its
@@ -30,10 +56,6 @@ current installation method. When migrating, update the provider/package
 explicitly without changing the logical ID.
 
 ```sh
-# Decide to keep the Apple developer tools, then install them explicitly.
-~/.local/bin/laptopbuddy record devtools permanent apple command-line-tools "Git and compilers"
-xcode-select --install
-
 # Example of a candidate, not an installation command:
 ~/.local/bin/laptopbuddy record jq evaluating macports jq "Try JSON processing"
 
@@ -61,6 +83,7 @@ is not proof it is uninstalled; the current scan is deliberately limited.
   inventory/observed.tsv   # latest observation; never promoted automatically
   inventory/system.txt     # platform and timestamp
   exports/                 # versioned export directories
+  bootstrap/devtools.pending # only when an Apple install request is pending
 ```
 
 Do not put authentication tokens, SSH keys or passwords in the register.
@@ -87,6 +110,7 @@ or concurrent-writer coordination is implemented yet.
 ## Scope and future milestones
 
 - Read-only inspection, local intent recording, explicit export/import.
+- Resumable Apple developer-tools prerequisite bootstrap.
 - Manager-specific inventory for installed Homebrew formulae/casks and active
   MacPorts ports, limited commands, top-level apps, and Apple developer tools.
 - No complete app inventory, dependency graph or automatic migration mapping.
@@ -98,6 +122,9 @@ or concurrent-writer coordination is implemented yet.
 - Intel Tahoe is the first runtime target; package managers are optional and
   subject to lifecycle/architecture checks.
 
-Run the mock-based tests with `bash macos/tests/smoke.sh`. These test intent
+Run the mock-based tests with `bash macos/tests/smoke.sh` and
+`bash macos/tests/bootstrap.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
-and initialization idempotency. They are not evidence of real macOS testing.
+initialization idempotency, and installer request/resume/verification behavior.
+The initial inventory was smoke-tested on a real Intel Tahoe Mac; the new
+installer path still requires real macOS validation.

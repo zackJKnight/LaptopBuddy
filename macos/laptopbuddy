@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.1.0
+VERSION=0.2.0
 
 fail() { printf 'LaptopBuddy: %s\n' "$*" >&2; exit 1; }
 usage() {
@@ -15,6 +15,7 @@ usage() {
 LaptopBuddy — first-run environment inventory and intent management
 
   laptopbuddy init
+  laptopbuddy bootstrap [--plan|--retry]
   laptopbuddy scan
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
@@ -24,6 +25,7 @@ LaptopBuddy — first-run environment inventory and intent management
 
 States: permanent, evaluating, one-off, ignored
 Providers: apple, command, brew-formula, brew-cask, macports, application, manual
+Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
 Scan detects installed tools; record is an explicit decision, never an installer.
 Export preserves permanent tool records only. Import never installs software.
 HELP
@@ -46,6 +48,91 @@ init() {
   printf 'Local state: %s\nNo packages installed; no shell profiles changed.\n' "$ROOT"
 }
 
+# Check the selected developer directory AND its real Git executable; never
+# invoke /usr/bin/git (Apple's on-demand installer shim) during discovery.
+developer_tools_ready() {
+  local selected binary
+  command -v xcode-select >/dev/null 2>&1 || return 1
+  selected=$(xcode-select -p 2>/dev/null) || return 1
+  [ -d "$selected" ] || return 1
+  for binary in "$selected/usr/bin/git" "$selected/Toolchains/XcodeDefault.xctoolchain/usr/bin/git"; do
+    if [ -x "$binary" ] && "$binary" --version >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The only default installable prerequisite at present. Honor existing intent
+# (including an explicitly non-permanent classification) instead of overwriting it.
+check_devtools_intent() {
+  [ -f "$REGISTER" ] || return 0
+  local conflicts
+  conflicts=$(awk -F '\t' 'NR>1 && ($1=="devtools" || ($3=="apple" && $4=="command-line-tools")) && ($2!="permanent" || $3!="apple" || $4!="command-line-tools") {print $1}' "$REGISTER")
+  [ -z "$conflicts" ] || fail "Conflicting developer tools record: $conflicts. Review your intent before bootstrapping."
+}
+
+bootstrap() {
+  [ "$#" -le 1 ] || fail 'Usage: bootstrap [--plan|--retry]'
+  local option=${1:-} pending="$ROOT/bootstrap/devtools.pending" existing
+  case "$option" in ''|--plan|--retry) :;; *) fail 'Usage: bootstrap [--plan|--retry]';; esac
+  command -v xcode-select >/dev/null 2>&1 || fail 'Apple xcode-select is unavailable.'
+  check_devtools_intent
+  if [ "$option" = --plan ]; then
+    printf 'Plan: initialize local state if needed and record Apple developer tools as permanent if not recorded.\n'
+    if developer_tools_ready; then
+      printf 'Developer tools are usable; refresh inventory.\n'
+    elif [ -f "$pending" ]; then
+      printf 'Installer previously requested; verify after completion or explicitly retry.\n'
+    else
+      printf 'Developer tools missing: request Apple installer and pause for required confirmation.\n'
+    fi
+    printf 'No changes made.\n'
+    return
+  fi
+  init
+  existing=$(awk -F '\t' 'NR>1 && $3=="apple" && $4=="command-line-tools" {print $1}' "$REGISTER")
+  if [ -z "$existing" ]; then
+    record devtools permanent apple command-line-tools 'Required for Git and development tools'
+  fi
+
+  if developer_tools_ready; then
+    rm -f "$pending"
+    printf 'Developer tools verified: selected Git executable runs successfully.\n'
+    scan
+    printf 'Bootstrap complete for implemented prerequisites. No other packages installed.\n'
+    return
+  fi
+
+  # A pending marker means a request was issued, not that installation succeeded.
+  # On repeat runs, verify first and do not launch another installer unnecessarily.
+  if [ -f "$pending" ] && [ "$option" != --retry ]; then
+    printf 'Developer tools installation is not verified yet. Complete the Apple dialog, then rerun bootstrap.\n'
+    printf 'If you cancelled the installer, use bootstrap --retry.\n'
+    return 75
+  fi
+  mkdir -p "$ROOT/bootstrap"
+  printf 'Requesting Apple Command Line Developer Tools installer...\n'
+  if ! xcode-select --install; then
+    if developer_tools_ready; then
+      rm -f "$pending"
+      scan
+      printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
+      return
+    fi
+    fail 'Apple did not accept the install request. Check for an existing dialog or retry when ready.'
+  fi
+  date -u '+%Y-%m-%dT%H:%M:%SZ' > "$pending"
+  if developer_tools_ready; then
+    rm -f "$pending"
+    scan
+    printf 'Developer tools verified. Bootstrap complete for implemented prerequisites.\n'
+    return
+  fi
+  printf 'Installer requested, not yet verified. Complete Apple’s dialog, then rerun bootstrap.\n'
+  return 75
+}
+
 scan() {
   require_init
   local tmp details tool item lines app dir provider package
@@ -59,7 +146,7 @@ scan() {
     printf 'Shell: %s\n' "${SHELL:-unknown}"
   } > "$details"
   {
-    if command -v xcode-select >/dev/null 2>&1 && xcode-select -p >/dev/null 2>&1; then
+    if developer_tools_ready; then
       printf 'apple\tcommand-line-tools\n'
     fi
     for tool in brew port pwsh fnm mise node chezmoi; do
@@ -72,7 +159,7 @@ scan() {
     while IFS= read -r tool; do
       [ -n "$tool" ] || continue
       if [ "$tool" = git ] && [ "$(command -v git || true)" = /usr/bin/git ]; then
-        command -v xcode-select >/dev/null 2>&1 && xcode-select -p >/dev/null 2>&1 || continue
+        developer_tools_ready || continue
       fi
       command -v "$tool" >/dev/null 2>&1 && printf 'command\t%s\n' "$tool" || :
     done < <(awk -F '\t' 'NR>1 && $3=="command" {print $4}' "$REGISTER")
@@ -164,6 +251,7 @@ import_snapshot() {
 
 case "${1:-help}" in
   init) [ "$#" = 1 ] || fail 'Usage: init'; init;;
+  bootstrap) shift; bootstrap "$@";;
   scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;

@@ -4,11 +4,17 @@ SCRIPT="$(cd "$(dirname "$0")/.." && pwd)/laptopbuddy"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home" LAPTOPBUDDY_HOME="$T/state"
-mkdir -p "$HOME/Applications/Test App.app" "$T/bin" "$T/cloud"
+mkdir -p "$HOME/Applications/Test App.app" "$T/bin" "$T/cloud" "$T/developer/usr/bin"
+export MOCK_DEV_DIR="$T/developer"
+cat > "$MOCK_DEV_DIR/usr/bin/git" <<'MOCK'
+#!/bin/bash
+printf 'git version mock\n'
+MOCK
+chmod +x "$MOCK_DEV_DIR/usr/bin/git"
 export PATH="$T/bin:$PATH"
 cat > "$T/bin/xcode-select" <<'MOCK'
 #!/bin/bash
-[ "$1" = -p ] && printf '/mock/developer\n'
+[ "$1" = -p ] && printf '%s\n' "$MOCK_DEV_DIR"
 MOCK
 cat > "$T/bin/brew" <<'MOCK'
 #!/bin/bash
