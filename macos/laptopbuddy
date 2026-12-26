@@ -7,7 +7,8 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.4.3
+VERSION=0.5.0
+UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
 APPROVED="$ROOT/desired/zsh.zsh"
@@ -24,6 +25,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy init
   laptopbuddy bootstrap [--plan|--retry]
   laptopbuddy scan
+  laptopbuddy review [--last-scan]
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
   laptopbuddy shell [status|try|promote|discard]
@@ -32,12 +34,13 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy archive-windows
   laptopbuddy export [DIRECTORY]
   laptopbuddy import PERMANENT.tsv
+  laptopbuddy update
   laptopbuddy version
 
 States: permanent, evaluating, one-off, ignored
 Providers: apple, command, brew-formula, brew-cask, macports, application, manual
 Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
-Scan detects installed tools; record is an explicit decision, never an installer.
+Scan detects installed tools; review guides classification; record is an explicit decision, never an installer.
 Bootstrap also installs a minimal managed zsh startup hook.
 Publish preserves permanent records and approved zsh configuration locally, then copies them to iCloud when available.
 Export creates an explicit standalone snapshot outside Git repositories.
@@ -272,6 +275,93 @@ record() {
   fi
 }
 
+# Guide a user through individual decisions rather than forcing them to
+# remember IDs, provider names or command syntax. No automatic promotions.
+review_id() {
+  local base candidate suffix=1
+  base=$(printf '%s-%s' "$1" "$2" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed 's/[^a-z0-9._-][^a-z0-9._-]*/-/g')
+  candidate=$base
+  while awk -F '\t' -v id="$candidate" 'NR>1 && $1==id {found=1} END {exit !found}' "$REGISTER"; do
+    suffix=$((suffix+1))
+    candidate="$base-$suffix"
+  done
+  printf '%s\n' "$candidate"
+}
+
+review() {
+  require_init
+  [ "$#" -le 1 ] || fail 'Usage: review [--last-scan]'
+  case "${1:-}" in
+    '') scan;;
+    --last-scan) [ -f "$OBSERVED" ] || fail 'No inventory yet; run review without --last-scan.';;
+    *) fail 'Usage: review [--last-scan]';;
+  esac
+  local provider package id state choice next note count=0 changed=0
+  printf '\nReview installed items (unclassified or evaluating). This may include dependencies and system apps.\n'
+  printf '1 = keep permanently; 2 = evaluate; 3 = one-off; 4 = ignore; Enter = later; q = finish.\n'
+  # Read candidates from a separate file descriptor so choices come from stdin.
+  while IFS=$'\t' read -r provider package id state <&3; do
+    count=$((count+1))
+    while :; do
+      printf '\n%s:%s [%s] > ' "$provider" "$package" "$state"
+      IFS= read -r choice || choice=q
+      case "$choice" in
+        1) next=permanent; break;;
+        2) next=evaluating; break;;
+        3) next=one-off; break;;
+        4) next=ignored; break;;
+        ''|q|Q) next=; break;;
+        *) printf 'Choose 1, 2, 3, 4, Enter, or q.\n';;
+      esac
+    done
+    case "$choice" in q|Q) break;; esac
+    [ -n "$next" ] || continue
+    [ "$state" != "$next" ] || continue
+    note=''
+    if [ "$id" = '-' ]; then
+      id=$(review_id "$provider" "$package")
+    else
+      note=$(awk -F '\t' -v id="$id" 'NR>1 && $1==id {print $5}' "$REGISTER")
+    fi
+    # Each permanent decision is immediately durable; never lose decisions
+    # simply because a review was interrupted.
+    record "$id" "$next" "$provider" "$package" "$note"
+    changed=$((changed+1))
+  done 3< <(awk -F '\t' '
+    FILENAME==ARGV[1] {if(FNR>1) {k=$3 SUBSEP $4; ids[k]=$1; states[k]=$2} next}
+    NF==2 {k=$1 SUBSEP $2; if (!(k in states) || states[k]=="evaluating")
+      printf "%s\t%s\t%s\t%s\n",$1,$2,(k in ids ? ids[k] : "-"),(k in states ? states[k] : "unclassified")}
+  ' "$REGISTER" "$OBSERVED")
+  if [ "$count" = 0 ]; then printf 'Nothing needs review.\n'
+  else printf '\nReview complete: %s decision(s) updated.\n' "$changed"; fi
+}
+
+# Preview branch is the update channel while phase 1 remains a draft.
+# Fetch only the program itself, validate and replace atomically. Never run
+# downloaded code as part of update and never transmit local state.
+update_self() {
+  local target="$HOME/.local/bin/laptopbuddy" dir="$HOME/.local/bin" tmp source
+  [ -f "$target" ] && [ ! -L "$target" ] || fail 'Expected LaptopBuddy at ~/.local/bin/laptopbuddy.'
+  outside_git_tree "$dir" || fail 'Install directory must be outside Git repositories.'
+  source="https://raw.githubusercontent.com/zackJKnight/LaptopBuddy/refs/heads/$UPDATE_REF/macos/laptopbuddy"
+  tmp=$(mktemp "$dir/.laptopbuddy-update.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 -fsSL "$source" -o "$tmp" || fail 'Update download failed; existing command unchanged.'
+  [ "$(head -n 1 "$tmp")" = '#!/bin/bash' ] &&
+    grep -Eq '^VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$tmp" &&
+    /bin/bash -n "$tmp" || fail 'Downloaded script failed validation; existing command unchanged.'
+  if cmp -s "$target" "$tmp"; then
+    printf 'LaptopBuddy is already up to date.\n'
+  else
+    chmod 700 "$tmp"
+    [ ! -L "$target" ] || fail 'Install target changed during update.'
+    mv "$tmp" "$target"
+    printf 'LaptopBuddy updated. Run laptopbuddy version or bootstrap as needed.\n'
+  fi
+  rm -f "$tmp"
+  trap - EXIT
+}
+
 status() {
   require_init
   printf '\n=== Recorded intent ===\n'
@@ -490,80 +580,6 @@ cloud_copy() {
   printf 'iCloud Drive copy verified locally: %s\n' "$dest"
 }
 
-# Apple's supported Foundation resource values distinguish the presence of a
-# local iCloud Drive copy from an upload. Only report success when EVERY file
-# reports uploaded, not uploading, and no known conflict or sync problem.
-# Swift ships with the verified Apple development tools; do not invoke an
-# installer, download a dependency, or infer success from missing metadata.
-icloud_upload_report() {
-  local label=$1 folder=$2 swift stage result file
-  shift 2
-  local paths=()
-  for file in "$@"; do
-    [ -f "$folder/$file" ] && [ ! -L "$folder/$file" ] || {
-      printf '%s: Apple upload status unknown (file unavailable).\n' "$label"
-      return 0
-    }
-    paths+=( "$folder/$file" )
-  done
-  if ! developer_tools_ready || ! command -v xcrun >/dev/null 2>&1 ||
-     ! swift=$(xcrun --find swift 2>/dev/null) || [ ! -x "$swift" ]; then
-    printf '%s: Apple upload status unknown (native metadata reader unavailable).\n' "$label"
-    return 0
-  fi
-  stage=$(mktemp -d "$ROOT/storage/.icloud-status.XXXXXX")
-  cat > "$stage/check.swift" <<'SWIFT'
-import Foundation
-
-let keys: Set<URLResourceKey> = [
-    .isUbiquitousItemKey,
-    .ubiquitousItemIsUploadedKey,
-    .ubiquitousItemIsUploadingKey,
-    .ubiquitousItemUploadingErrorKey,
-    .ubiquitousItemHasUnresolvedConflictsKey,
-    .ubiquitousItemIsExcludedFromSyncKey
-]
-var unknown = false
-var pending = false
-var problem = false
-let paths = Array(CommandLine.arguments.dropFirst())
-if paths.isEmpty { unknown = true }
-for path in paths {
-    do {
-        let values = try URL(fileURLWithPath: path).resourceValues(forKeys: keys)
-        if values.ubiquitousItemUploadingError != nil ||
-           values.ubiquitousItemHasUnresolvedConflicts == true ||
-           values.ubiquitousItemIsExcludedFromSync == true {
-            problem = true
-        } else if values.isUbiquitousItem != true {
-            unknown = true
-        } else if values.ubiquitousItemIsUploaded == false ||
-                  values.ubiquitousItemIsUploading == true {
-            pending = true
-        } else if values.ubiquitousItemIsUploaded != true ||
-                  values.ubiquitousItemIsUploading != false {
-            unknown = true
-        }
-    } catch {
-        unknown = true
-    }
-}
-if problem { print("problem") }
-else if pending { print("pending") }
-else if unknown { print("unknown") }
-else { print("uploaded") }
-SWIFT
-  printf 'Checking Apple upload status for %s...\n' "$label"
-  result=$("$swift" "$stage/check.swift" "${paths[@]}" 2>/dev/null) || result=unknown
-  rm -rf "$stage"
-  case "$result" in
-    uploaded) printf '%s: Apple reports all files uploaded.\n' "$label";;
-    pending) printf '%s: Apple reports upload pending or in progress.\n' "$label";;
-    problem) printf '%s: Apple reports an upload error, sync exclusion or conflict.\n' "$label";;
-    *) printf '%s: Apple upload status unknown; check iCloud Drive in Finder or at iCloud.com.\n' "$label";;
-  esac
-}
-
 # One-time migration of the old public Windows configuration. Keep these
 # source files inert: the historic PowerShell profile contains a Git publisher.
 # Do not invoke PowerShell, clone repositories, or execute the archived text.
@@ -628,7 +644,6 @@ archive_windows() {
   legacy_valid "$LEGACY_ARCHIVE" || fail 'Local Windows legacy archive is incomplete or altered; no overwrite.'
   printf 'Legacy Windows configuration archived as text: %s\n' "$LEGACY_ARCHIVE"
   publish_legacy || return 75
-  icloud_upload_report 'Windows legacy archive' "$cloud" legacy-profile.ps1.txt repositories.txt manifest.sha256
   printf 'No archived code executed. Confirm the archive is safely in iCloud before removing the public originals.\n'
 }
 
@@ -714,28 +729,22 @@ publish() {
 
 storage_status() {
   require_init
-  local snapshot cloud
-  local files=()
+  local snapshot
   printf 'Private durable storage: iCloud Drive; local working state and recovery cache.\n'
   printf 'Local snapshots: %s/exports\n' "$ROOT"
   printf 'iCloud destination: %s\n' "$ICLOUD_DEST"
+  printf 'Storage checks compare local files only.\n'
   snapshot=$(latest_snapshot || true)
   if [ -z "$snapshot" ]; then
     printf 'No published local snapshot yet.\n'
   elif snapshot_matches "$snapshot" "$ICLOUD_DEST/${snapshot##*/}"; then
-    printf 'Latest snapshot: iCloud Drive copy matches local data (upload not verified by local comparison).\n'
-    cloud="$ICLOUD_DEST/${snapshot##*/}"
-    files=(permanent.tsv)
-    [ ! -f "$snapshot/zsh.zsh" ] || files+=(zsh.zsh)
-    [ ! -f "$snapshot/manifest.sha256" ] || files+=(manifest.sha256)
-    icloud_upload_report 'Latest approved snapshot' "$cloud" "${files[@]}"
+    printf 'Latest snapshot: iCloud Drive copy matches local data.\n'
   else
     printf 'Latest snapshot: local only or iCloud copy unavailable/conflicting.\n'
   fi
   if [ -e "$LEGACY_ARCHIVE" ]; then
     if legacy_matches "$LEGACY_ARCHIVE" "$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}"; then
-      printf 'Windows legacy archive: iCloud copy matches local archive (upload not verified by local comparison).\n'
-      icloud_upload_report 'Windows legacy archive' "$ICLOUD_DEST/${LEGACY_ARCHIVE##*/}" legacy-profile.ps1.txt repositories.txt manifest.sha256
+      printf 'Windows legacy archive: iCloud copy matches local archive.\n'
     else
       printf 'Windows legacy archive: local only or iCloud copy unavailable/conflicting.\n'
     fi
@@ -799,6 +808,7 @@ case "${1:-help}" in
   init) [ "$#" = 1 ] || fail 'Usage: init'; init;;
   bootstrap) shift; bootstrap "$@";;
   scan) [ "$#" = 1 ] || fail 'Usage: scan'; scan;;
+  review) shift; review "$@";;
   status) [ "$#" = 1 ] || fail 'Usage: status'; status;;
   record) shift; record "$@";;
   shell) shift; shell_command "$@";;
@@ -807,6 +817,7 @@ case "${1:-help}" in
   archive-windows) [ "$#" = 1 ] || fail 'Usage: archive-windows'; archive_windows;;
   export) shift; export_snapshot "$@";;
   import) shift; import_snapshot "$@";;
+  update) [ "$#" = 1 ] || fail 'Usage: update'; update_self;;
   version|--version) printf '%s\n' "$VERSION";;
   help|-h|--help) usage;;
   *) usage >&2; fail "Unknown command: $1";;

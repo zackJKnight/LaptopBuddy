@@ -25,6 +25,19 @@ Homebrew, MacPorts, PowerShell, or an iCloud permission grant. The script
 automatically adds ~/.local/bin to the PATH in new interactive zsh sessions
 when bootstrap completes. Open a new Terminal tab, then use `laptopbuddy`.
 
+## Update LaptopBuddy
+
+```sh
+laptopbuddy update
+```
+
+This explicit command downloads only the program from the project's preview
+branch while phase 1 is under review, checks its shell syntax, and atomically
+replaces the installed executable. It does not run the downloaded script,
+change private state, or automatically install anything. Use
+`~/.local/bin/laptopbuddy update` in a Terminal session that has not yet loaded
+the PATH hook.
+
 ## Bootstrap prerequisite: Apple developer tools
 
 The explicitly invoked bootstrap command records Apple developer tools as
@@ -51,6 +64,21 @@ is not success. No sudo or installer-dialog bypass is performed. There are no ot
 See [Apple's official installation instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/).
 
 ## Record decisions
+
+Start with the guided review instead of memorizing provider or package IDs:
+
+```sh
+laptopbuddy review
+```
+
+It refreshes the inventory, then asks how to classify each unclassified or
+evaluating item. Enter 1 to keep it permanently, 2 to evaluate, 3 for a
+one-off, 4 to ignore, Enter to decide later, or q to finish. Already classified
+permanent, one-off, and ignored items are skipped. Permanent decisions are
+published immediately; nothing is installed or removed. Review can also use
+the last successful inventory with `review --last-scan`. To change an
+existing record, use the explicit record command below.
+
 
 A logical ID identifies your intent; provider and package identify its
 current installation method. When migrating, update the provider/package
@@ -167,17 +195,11 @@ creating duplicates.
 ```
 
 A cloud-side file with different content is never silently overwritten.
-An immediately verified iCloud Drive copy is not proof that Apple uploaded
-it. `laptopbuddy storage` first compares the local and iCloud Drive files,
-then queries Apple's Foundation URL resource values using Swift from the
-already-installed developer tools. It reports all files uploaded only when
-the system reports each item present in iCloud and no upload in progress or
-known sync issue. Unavailable or ambiguous metadata is reported as unknown.
-The check is read-only, does not need a third-party dependency, and never
-removes data. Verify independently at iCloud.com or on a second device
-before irreversible cleanup of the original source.
+Storage checks compare local copies only, including the iCloud Drive folder.
+They do not query Apple's upload metadata, poll for sync, or wait for a cloud
+upload. Before deleting a separate original, independently confirm the
+private archive is recoverable.
 
-See [Apple's upload resource value documentation](https://developer.apple.com/documentation/foundation/urlresourcevalues/ubiquitousitemisuploaded).
 Publication retries target the current approved snapshot; previous local
 snapshots are kept, not all retroactively uploaded.
 
@@ -218,9 +240,8 @@ download and retries a pending local archive on normal publication. The
 archive retains the old configuration as found in GitHub, not unpublished
 edits on another machine.
 
-The archive command also queries Apple's upload metadata. After the iCloud
-copy has uploaded and the archive is independently recoverable, the old tracked configuration may be
-removed from the public repository. Historical Git commits are a separate
+After the archive is independently recoverable in iCloud, the old tracked
+configuration may be removed from the public repository. Historical Git commits are a separate
 cleanup task; removing files in a new commit does not erase prior copies.
 Never use the legacy GitHub publishing function or restore archived Windows
 code as an executable profile without reviewing it.
@@ -242,14 +263,14 @@ code as an executable profile without reviewing it.
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, and `bash macos/tests/icloud-status.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, `bash macos/tests/review.sh`, and `bash macos/tests/update.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
 storage creation, fallback, retry, deduplication and conflict protection,
 managed zsh behavior using real zsh in an isolated test home, and rejection of
 Git-backed storage and export destinations, and migration of synthetic legacy
-configuration without execution or overwriting a conflicting archive, and
-conservative upload-status reporting using a mocked native metadata reader.
+configuration without execution or overwriting a conflicting archive, guided
+classification, and atomic updates with a mocked code download.
 The inventory, developer-tools bootstrap, local iCloud Drive publication,
 and managed zsh startup hook have been smoke-tested on macOS. Automated
 privacy guard tests have run in an isolated environment.
