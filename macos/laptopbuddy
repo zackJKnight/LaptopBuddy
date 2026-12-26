@@ -7,7 +7,7 @@ ROOT="${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}"
 REGISTER="$ROOT/desired/tools.tsv"
 OBSERVED="$ROOT/inventory/observed.tsv"
 HEADER=$'id\tstate\tprovider\tpackage\tnote'
-VERSION=0.6.0
+VERSION=0.6.1
 UPDATE_REF=macos/phase-1-bootstrap
 LEGACY_REF=fc0025a1581864456499c1341b8e803eb942a8e1
 LEGACY_ARCHIVE="$ROOT/exports/Legacy-Windows-v1-${LEGACY_REF:0:12}"
@@ -29,7 +29,7 @@ LaptopBuddy — first-run environment inventory and intent management
   laptopbuddy restore [--plan|--apply]
   laptopbuddy status
   laptopbuddy record ID STATE PROVIDER PACKAGE [NOTE]
-  laptopbuddy shell [status|try|promote|discard]
+  laptopbuddy shell [setup|status|try|promote|discard]
   laptopbuddy publish
   laptopbuddy storage
   laptopbuddy archive-windows
@@ -42,7 +42,7 @@ States: permanent, evaluating, one-off, ignored
 Providers: apple, command, brew-formula, brew-cask, macports, application, manual
 Bootstrap records the required Apple developer tools and requests Apple's installer if needed.
 Scan detects installed tools; review guides classification; record is an explicit decision, never an installer.
-Bootstrap installs a minimal managed zsh startup hook and offers permanent package restoration.
+Bootstrap installs the command and a managed zsh alias, then offers permanent package restoration.
 Restore previews missing approved items; --apply installs supported packages using an existing manager.
 Publish preserves permanent records and approved zsh configuration locally, then copies them to iCloud when available.
 Export creates an explicit standalone snapshot outside Git repositories.
@@ -141,7 +141,7 @@ bootstrap() {
     else
       printf 'Developer tools missing: request Apple installer and pause for required confirmation.\n'
     fi
-    printf 'After developer tools verification, prepare the managed zsh hook, publish approved intent and offer restoration of missing permanent packages.\n'
+    printf 'After developer tools verification, install the command and managed zsh alias, publish approved intent and offer restoration of missing permanent packages.\n'
     printf 'No changes made.\n'
     return
   fi
@@ -551,13 +551,42 @@ if [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/local/zsh.trial.zsh" ]]; then
 elif [[ -r "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh" ]]; then
   source "${LAPTOPBUDDY_HOME:-$HOME/.laptopbuddy}/desired/zsh.zsh"
 fi
-# <<< LaptopBuddy managed zsh <<<
 BLOCK
+  if [ "${1:-current}" != legacy ]; then
+    # Resolve HOME in the interactive shell, safely including spaces.
+    cat <<'ALIAS'
+alias laptopbuddy='"$HOME/.local/bin/laptopbuddy"'
+ALIAS
+  fi
+  printf '%s\n' '# <<< LaptopBuddy managed zsh <<<'
+}
+
+# Bootstrap also works from a reviewed downloaded script or source checkout.
+# Never silently replace a different existing executable: update is explicit.
+install_local_command() {
+  local dir="$HOME/.local/bin" target="$HOME/.local/bin/laptopbuddy" src="${BASH_SOURCE[0]}" tmp
+  outside_git_tree "$dir" || fail 'Install directory must be outside Git repositories.'
+  [ ! -L "$target" ] || fail 'LaptopBuddy executable is a symlink; refusing to replace it.'
+  if [ -e "$target" ]; then
+    [ -f "$target" ] && cmp -s "$src" "$target" || fail 'A different LaptopBuddy executable is already installed; use its update command.'
+    if [ ! -x "$target" ]; then chmod 700 "$target"; fi
+    return
+  fi
+  [ -f "$src" ] || fail 'Run bootstrap from a saved LaptopBuddy script.'
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.laptopbuddy-install.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cp "$src" "$tmp"
+  chmod 700 "$tmp"
+  [ ! -e "$target" ] && [ ! -L "$target" ] || fail 'Install target appeared; no overwrite.'
+  mv "$tmp" "$target"
+  trap - EXIT
+  printf 'LaptopBuddy command installed: %s\n' "$target"
 }
 
 shell_setup() {
   require_init
-  local rc="$HOME/.zshrc" block tmp existing backup zd
+  local rc="$HOME/.zshrc" block tmp existing backup zd migration=0
   [ -x /bin/zsh ] || fail 'Native zsh unavailable.'
   # zsh can select another startup directory through .zshenv. Discover it
   # using native noninteractive zsh rather than writing to the wrong location.
@@ -566,6 +595,7 @@ shell_setup() {
   [ ! -L "$rc" ] || fail '.zshrc is a symlink; existing shell configuration left unchanged.'
   [ ! -e "$rc" ] || [ -f "$rc" ] || fail '.zshrc is not a regular file.'
   [ ! -L "$APPROVED" ] && [ ! -L "$TRIAL" ] || fail 'Managed shell file is a symlink.'
+  install_local_command
   if [ ! -e "$APPROVED" ]; then
     printf '%s\n' '# LaptopBuddy approved zsh customizations.' '# Use laptopbuddy shell try to evaluate changes before making them permanent.' > "$APPROVED"
   fi
@@ -573,16 +603,29 @@ shell_setup() {
   block=$(shell_block)
   if [ -f "$rc" ] && grep -Fq 'LaptopBuddy managed zsh' "$rc"; then
     existing=$(sed -n '/^# >>> LaptopBuddy managed zsh >>>$/,/^# <<< LaptopBuddy managed zsh <<<$/p' "$rc")
-    [ "$existing" = "$block" ] && [ "$(grep -Fc 'LaptopBuddy managed zsh' "$rc")" -eq 2 ] || fail 'Managed zsh block modified; leaving .zshrc unchanged.'
-    printf 'LaptopBuddy zsh startup hook already installed.\n'
-    return
+    [ "$(grep -Fc 'LaptopBuddy managed zsh' "$rc")" -eq 2 ] || fail 'Managed zsh block modified; leaving .zshrc unchanged.'
+    if [ "$existing" = "$block" ]; then
+      printf 'LaptopBuddy zsh alias and startup hook already installed.\n'
+      return
+    elif [ "$existing" = "$(shell_block legacy)" ]; then
+      migration=1
+    else
+      fail 'Managed zsh block modified; leaving .zshrc unchanged.'
+    fi
   fi
   tmp=$(mktemp "$HOME/.zshrc.laptopbuddy.XXXXXX")
   trap 'rm -f "$tmp"' EXIT
-  if [ -f "$rc" ]; then
-    cp -p "$rc" "$tmp"
+  if [ -f "$rc" ]; then cp -p "$rc" "$tmp"; fi
+  if [ "$migration" = 1 ]; then
+    # Replace only the exact older block; leave all surrounding content intact.
+    awk -v block="$block" '
+      $0=="# >>> LaptopBuddy managed zsh >>>" {print block; inside=1; next}
+      $0=="# <<< LaptopBuddy managed zsh <<<" {inside=0; next}
+      !inside {print}
+    ' "$rc" > "$tmp"
+  else
+    printf '\n%s\n' "$block" >> "$tmp"
   fi
-  printf '\n%s\n' "$block" >> "$tmp"
   /bin/zsh -n "$tmp" || fail 'Existing or proposed .zshrc has a syntax error; no change made.'
   if [ -f "$rc" ]; then
     mkdir -p "$ROOT/local/backups"
@@ -592,13 +635,14 @@ shell_setup() {
   fi
   mv "$tmp" "$rc"
   trap - EXIT
-  printf 'LaptopBuddy zsh startup hook installed; available in new Terminal tabs.\n'
+  printf 'LaptopBuddy zsh alias and startup hook installed; available in new Terminal tabs.\n'
 }
 
 shell_command() {
   require_init
-  [ "$#" -le 1 ] || fail 'Usage: shell [status|try|promote|discard]'
+  [ "$#" -le 1 ] || fail 'Usage: shell [setup|status|try|promote|discard]'
   local action=${1:-status} tmp editor backup
+  if [ "$action" = setup ]; then shell_setup; return; fi
   [ -f "$APPROVED" ] && [ ! -L "$APPROVED" ] && [ ! -L "$TRIAL" ] || fail 'Run bootstrap to set up zsh first.'
   case "$action" in
     status)
@@ -647,7 +691,7 @@ shell_command() {
       mv "$TRIAL" "$backup"
       printf 'Trial discarded (backup: %s). New Terminal tabs use approved configuration.\n' "$backup"
       ;;
-    *) fail 'Usage: shell [status|try|promote|discard]';;
+    *) fail 'Usage: shell [setup|status|try|promote|discard]';;
   esac
 }
 

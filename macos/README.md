@@ -3,7 +3,8 @@
 An offline-first, dependency-free starting point for a freshly installed Mac.
 The bootstrap can request Apple’s Command Line Developer Tools installer. It
 does not install unapproved third-party software or copy arbitrary dotfiles. It
-adds a minimal managed startup hook to zsh, preserving existing profile content. It automatically publishes approved intent to iCloud Drive
+installs its command and adds a minimal managed startup hook and explicit alias
+to zsh, preserving existing profile content. It automatically publishes approved intent to iCloud Drive
 when accessible, keeping a local snapshot first. It records
 the difference between what is installed and what you intend to restore.
 
@@ -22,8 +23,18 @@ chmod 700 ~/.local/bin/laptopbuddy
 
 This requires only native macOS utilities and Bash; it does not require Xcode,
 Homebrew, MacPorts, PowerShell, or an iCloud permission grant. The script
-automatically adds ~/.local/bin to the PATH in new interactive zsh sessions
-when bootstrap completes. Open a new Terminal tab, then use `laptopbuddy`.
+automatically installs its executable if missing, adds ~/.local/bin to PATH,
+and defines an explicit `laptopbuddy` alias in new interactive zsh sessions.
+Open a new Terminal tab, then use `laptopbuddy`. For a one-time repair after
+upgrading from an older version, run:
+
+```sh
+~/.local/bin/laptopbuddy shell setup && exec /bin/zsh -l
+```
+
+Bootstrap applies the same repair automatically. No manual profile edits are
+needed. The command runs in a child process and cannot modify an already-open
+parent shell; the shell restart loads the new alias.
 
 ## Update LaptopBuddy
 
@@ -108,8 +119,10 @@ is not proof it is uninstalled; the current scan is deliberately limited.
 
 ## Make zsh your own
 
-Bootstrap installs just one managed block in `~/.zshrc` and backs up any
-existing file first. Repeating bootstrap does not append duplicate blocks.
+Bootstrap installs just one managed block in `~/.zshrc` (including the
+explicit alias) and backs up any existing file first. Repeating bootstrap
+does not append duplicate blocks. Known older managed blocks are upgraded
+in place; other profile content is preserved.
 It does not change your prompt, existing aliases, login shell, or other
 dotfiles. Symlinked profiles, custom ZDOTDIR, and modified managed blocks
 are refused rather than overwritten.
@@ -305,7 +318,7 @@ code as an executable profile without reviewing it.
   subject to lifecycle/architecture checks.
 
 Run the mock-based tests with `bash macos/tests/smoke.sh`,
-`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, `bash macos/tests/review.sh`, `bash macos/tests/update.sh`, and `bash macos/tests/restore.sh`. These test intent
+`bash macos/tests/bootstrap.sh`, `bash macos/tests/storage.sh`, `bash macos/tests/shell.sh`, `bash macos/tests/privacy.sh`, `bash macos/tests/legacy.sh`, `bash macos/tests/review.sh`, `bash macos/tests/update.sh`, `bash macos/tests/restore.sh`, and `bash macos/tests/alias.sh`. These test intent
 classification, scan, export exclusion, safe import, duplicate protection,
 initialization idempotency, installer request/resume/verification behavior,
 storage creation, fallback, retry, deduplication and conflict protection,
@@ -314,7 +327,8 @@ Git-backed storage and export destinations, and migration of synthetic legacy
 configuration without execution or overwriting a conflicting archive, guided
 classification, atomic updates with a mocked code download, and restore
 planning, explicit provider installs, idempotency, and verification using
-mock package managers.
+mock package managers, and alias migration and invocation in a real zsh
+login shell with an isolated home.
 The inventory, developer-tools bootstrap, local iCloud Drive publication,
 and managed zsh startup hook have been smoke-tested on macOS. Automated
 privacy guard tests have run in an isolated environment.
